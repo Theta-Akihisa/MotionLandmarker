@@ -107,7 +107,8 @@ Xcode の自動署名でビルドしている限り，署名は安定してい�
 | モード | 推論 | 対象 |
 |------|------|------|
 | 1人 | Holistic Landmarker（1つのモデルで顔・手・体） | 検出した1人 |
-| 複数人 | YOLO（yolo11n）で人物の枠を検出・追跡し，人物ごとに切り出して Holistic Landmarker を適用（最大5人）．画面は全体映像と人物ごとの枠を並べたタイル表示（3人以下は横1列，4〜5人は2×3） | 描画は全員．グラフは人物セレクタで選んだ人（既定は1人目）．face / hand / pose の CSV / JSON は画面中央に最も近い人（枠の中心が画面中央に近い人） |
+| 複数人（分割） | YOLO（yolo11n）で人物の枠を検出・追跡し，人物ごとに切り出して Holistic Landmarker を適用（最大5人）．画面は全体映像と人物ごとの枠を並べたタイル表示（3人以下は横1列，4〜5人は2×3） | 描画は全員．グラフは人物セレクタで選んだ人（既定は1人目）の正規化した指標．face / hand / pose の CSV / JSON は画面中央に最も近い人（枠の中心が画面中央に近い人） |
+| 複数人（重複） | 検出は複数人（分割）と同じ．画面は全体映像と，正規化した全員の骨格を 1 つに重ねた図の 2 マス | 重ね合わせの基準はグラフの人物セレクタで選んだ人．グラフと CSV / JSON は複数人（分割）と同じ |
 
 複数人モードでもランドマークの精度と出力形式は1人モードと同じです（33点＋ワールド座標，顔478点，手21点）．
 他の人物は半透明で描き，`json/{stem}/{stem}_people.json` に全員分のランドマーク（先頭が中央の人物）も保存します．
@@ -119,6 +120,32 @@ Xcode の自動署名でビルドしている限り，署名は安定してい�
   YOLO の重み（約 5 MB）は初回の切り替え時に自動でダウンロードされます．
 - **Ultralytics は AGPL-3.0 ライセンス**です．研究利用は問題ありませんが，配布・商用利用の際は条件を確認してください．
 - モードの設定は次回起動時も保持されます．
+
+複数人（分割）と複数人（重複）は見せ方が違うだけで，検出と録画は同じです．切り替えてもモデルは読み直さず，
+録画の再生中も切り替えられます．
+
+#### 複数人での正規化と重ね合わせ
+
+人どうしの動きを比べられるよう，複数人モードでは人物ごとに姿勢を正規化します（`python/motionlandmarker/normalize.py`
+の冒頭に手順の詳細．Swift 版は `PoseNormalizer.swift`）．
+
+1. 両肩の中点を原点にする
+2. 両肩の線がカメラと平行になるよう体の向き（ヨー）を戻し，肩の線が水平になるよう傾き（ロール）を戻す
+   （体の 3 次元座標は MediaPipe のワールド座標を使う）
+3. 肩幅を 1 として割る（Skobov & Lepage, LREC 2020 の "base body distance"）
+4. 手は手首に，顔は両耳の中点に付け直す（頭の向きは人どうしの違いとして残す）
+
+- **グラフ**：複数人モードの人物ごとの指標のうち，手首 x / y / 速度（肩幅単位），前腕の角度，手の向きは正規化した座標から計算します．
+  頭と体の向きは正規化すると消えるので元の座標から計算します．1 人モードと metrics CSV は従来どおりです
+- **重ね合わせ（複数人（重複））**：基準の人を太く，他の人を半透明で重ねます．他の人は上腕・前腕・手のひら・顔の幅を基準の人に
+  そろえ（向きだけを残す），体格の違いではなく関節の角度の違いが見えるようにしています．基準の人から肩幅の 15% 以上離れた
+  肘・手首・人差し指・鼻に輪を付け，骨の向きの差が 15° 以上の部位を図の下に表示します
+- `{stem}_people.json` の各人物には，正規化に使うワールド座標（`"world"`）も保存します．`"world"` の無い以前の録画では，
+  体の向きを画像の奥行きで代用するため，向きの補正が粗くなります
+
+参考：V. Skobov, Y. Lepage, "Video-to-HamNoSys Automated Annotation System", LREC 2020 SignLang Workshop
+（[論文](https://aclanthology.org/2020.signlang-1.34/)），[mp2signal](https://github.com/vskobov/mp2signal)（同じ著者の実装．
+AGPL-3.0 のためコードは使わず，手法だけを参考にしています）．
 
 #### 複数人モードの既知の制約（検証が不十分な点）
 
@@ -276,4 +303,5 @@ xattr -dr com.apple.quarantine /Applications/MotionLandmarker.app
 | `landmarker/models/holistic_landmarker.task` | MediaPipe のモデル．無ければ初回起動時にダウンロードされる |
 | `design/icon/` | アプリアイコンの元データ（`AppIcon.svg`，Windows 用の `AppIcon-windows.svg`，Icon Composer 用の背景と線の層） |
 | `scripts/release.sh` | 配布用 .app のビルドと zip 化 |
+| `scripts/make_normalize_fixture.py` | 複数人の正規化の照合用データ（`fixtures/normalize_cases.json`）を Python 版から作る．Swift 版は `--selftest --normalize-fixture` で同じ結果になるかを確かめる |
 | `.github/workflows/release.yml` | タグの push で GitHub Releases に公開する |
