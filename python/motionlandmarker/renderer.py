@@ -137,6 +137,7 @@ class Tile:
     slot: int
     bbox: tuple[float, float, float, float]     # 元画像に対する正規化 x, y, w, h（全体映像の枠の描画用）
     image: np.ndarray | None
+    distance_m: float | None = None             # 深度推定を使ったときのカメラからの距離（見出しに出す）
 
 
 def crop_rect(bbox: tuple[float, float, float, float], size: tuple[int, int],
@@ -214,7 +215,7 @@ def person_tiles(people: list[Person], background: np.ndarray | None, size: tupl
             img = cv2.resize(img, out, interpolation=cv2.INTER_AREA if img.shape[0] > TILE_HEIGHT else cv2.INTER_LINEAR)
         if style != "raw":
             draw_person(img, _person_in_rect(p, rect, size), options)
-        tiles.append(Tile(p.slot, p.bbox, img))
+        tiles.append(Tile(p.slot, p.bbox, img, p.distance_m))
     return tiles
 
 

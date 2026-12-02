@@ -39,6 +39,7 @@ class VideoView(QWidget):
         super().__init__(parent)
         self._image: QImage | None = None
         self._tiles: list[tuple[int, tuple[float, float, float, float], QImage | None]] = []   # (人物番号, bbox, 画像)
+        self._distances: dict[int, float] = {}      # 人物番号 -> カメラからの距離 [m]（深度推定を使ったとき）
         # 複数人（重複）：重ね合わせの画像，基準の人の番号，人物ごとのずれの説明
         self._overlay: tuple[QImage, int, list[tuple[int, str]]] | None = None
         self.mirror = False
@@ -59,6 +60,7 @@ class VideoView(QWidget):
         self._image = None if bgr is None else _bgr_to_qimage(bgr)
         self._tiles = ([(t.slot, t.bbox, None if t.image is None else _bgr_to_qimage(t.image)) for t in tiles]
                        if bgr is not None else [])
+        self._distances = {t.slot: t.distance_m for t in tiles if t.distance_m is not None}
         self._overlay = (None if overlay is None or bgr is None
                          else (_bgr_to_qimage(overlay.image), overlay.reference, overlay.notes))
         self.update()
@@ -135,7 +137,8 @@ class VideoView(QWidget):
                 bx = 1.0 - bx - bw
             box = QRectF(full.x() + bx * full.width(), full.y() + by * full.height(), bw * full.width(), bh * full.height())
             p.setPen(QPen(col, 2)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRect(box)
-            self._draw_label(p, str(slot), col, box.x(), box.y())
+            dist = self._distances.get(slot)
+            self._draw_label(p, str(slot) if dist is None else f"{slot}  {dist:.1f} m", col, box.x(), box.y())
         if self._overlay is not None:
             self._paint_overlay(p, rects[1])
             return
@@ -152,7 +155,8 @@ class VideoView(QWidget):
                 p.setPen(QColor(160, 160, 160)); p.setFont(QFont())
                 p.drawText(area, Qt.AlignmentFlag.AlignCenter, "未検出")
             p.setPen(QPen(col, 2)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRect(area.adjusted(1, 1, -1, -1))
-            self._draw_label(p, f"{slot}人目", col, area.x() + 4, area.y() + 4)
+            dist = self._distances.get(slot)
+            self._draw_label(p, f"{slot}人目" if dist is None else f"{slot}人目  {dist:.1f} m", col, area.x() + 4, area.y() + 4)
 
     def _paint_overlay(self, p: QPainter, area: QRect):
         """複数人（重複）の重ね合わせのマス．見出しとずれの説明は鏡映表示でも反転しないよう，画像の上に後から描く."""

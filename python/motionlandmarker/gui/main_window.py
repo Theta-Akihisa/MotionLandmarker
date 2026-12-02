@@ -21,6 +21,7 @@ from .. import metrics as M
 from .. import renderer
 from ..detectors import MODE_SINGLE, MODE_MULTI, MODE_OVERLAY, MODE_LABELS, MAX_PEOPLE, is_multi
 from ..renderer import DrawOptions
+from ..depth import available as depth_available
 from ..timeline import PeopleTrack, Timeline, recording_parts, variant_path
 from .app_icon import app_icon, set_windows_app_id
 from .camera import Camera
@@ -257,6 +258,7 @@ class MainWindow(QMainWindow):
         self._refresh_cameras()
         self._refresh_last_recording()
         QMetaObject.invokeMethod(w, "warm_up", Qt.ConnectionType.QueuedConnection)
+        self.wt.worker.pipeline.set_depth(self.depth_check.isChecked())
         if is_multi(self.person_mode):
             self.switching_mode = True
             self._set_mode.emit(self.person_mode)
@@ -310,8 +312,17 @@ class MainWindow(QMainWindow):
                                      "分割: 人物ごとのタイル / 重複: 正規化した全員の骨格を重ね，基準の人（グラフの人物）とのずれを示す")
         self.camera_combo = QComboBox()
         self.camera_combo.currentIndexChanged.connect(self._on_camera_selected)
+        # 深度推定（複数人モードの補助．研究用途のみ．既定はオフ）
+        self.depth_check = QCheckBox("深度（研究用）")
+        self.depth_check.setEnabled(depth_available())
+        self.depth_check.setChecked(self.depth_check.isEnabled() and self.settings.value("depthAssist", "false") == "true")
+        self.depth_check.setToolTip(
+            "複数人モードで Apple Depth Pro 2 の深度推定を使う：人物ごとの切り出しで，手前で重なる別の人と後ろの人を塗りつぶし，"
+            "カメラからの距離と肩幅（m）を求める．\n学習済みの重みは非営利の研究目的に限る（Apple Machine Learning Research Model License）．"
+            if self.depth_check.isEnabled() else "深度推定を使うには uv sync --extra multi --extra depth が必要")
+        self.depth_check.toggled.connect(self._on_depth_toggled)
         person_box = QVBoxLayout(); person_box.setSpacing(4)
-        person_box.addWidget(QLabel("人数")); person_box.addWidget(self.person_combo)
+        person_box.addWidget(QLabel("人数")); person_box.addWidget(self.person_combo); person_box.addWidget(self.depth_check)
         # 部位とミラーは 2 行に並べる（1 行目: 顔，体，ミラー / 2 行目: 左手，右手）
         part_grid = QGridLayout(); part_grid.setContentsMargins(0, 0, 0, 0)
         part_grid.setHorizontalSpacing(8); part_grid.setVerticalSpacing(6)
@@ -618,8 +629,9 @@ class MainWindow(QMainWindow):
             self.status_label.setText("モードを切り替え中（モデルの読み込み）…")
         else:
             fps = len(self.inference_times) / 2.0
-            accel = self.wt.worker.pipeline.detector.accel
-            self.status_label.setText(f"MediaPipe {fps:.1f} fps" + (f"（{accel}）" if accel else ""))
+            pipe = self.wt.worker.pipeline
+            extra = [a for a in (pipe.detector.accel, pipe.depth_status if is_multi(self.person_mode) else "") if a]
+            self.status_label.setText(f"MediaPipe {fps:.1f} fps" + (f"（{' · '.join(extra)}）" if extra else ""))
         self.status_label.setStyleSheet("")
 
     # ---------------------------------------------------------------- controls
@@ -651,6 +663,11 @@ class MainWindow(QMainWindow):
     def _on_part_toggled(self, key: str, on: bool):
         setattr(self.draw_options, key, on)
         self.wt.worker.pipeline.draw_options = DrawOptions(**vars(self.draw_options))
+
+    def _on_depth_toggled(self, on: bool):
+        self.settings.setValue("depthAssist", "true" if on else "false")
+        self.wt.worker.pipeline.set_depth(on)
+        self._update_status()
 
     def _on_mirror_toggled(self, on: bool):
         self.video.mirror = on
@@ -833,7 +850,7 @@ class MainWindow(QMainWindow):
             people = pb.people.people_at(pb.index)
             if self.person_mode == MODE_OVERLAY:
                 # 複数人（重複）：全体映像の枠と，正規化した全員の骨格の重ね合わせ（基準はグラフの人物）
-                tiles = [renderer.Tile(q.slot, q.bbox, None) for q in people if q.bbox is not None]
+                tiles = [renderer.Tile(q.slot, q.bbox, None, q.distance_m) for q in people if q.bbox is not None]
                 overlay = renderer.overlay_view(people, pb.people.aspect, self.slot_combo.currentData(),
                                                 self.video.tile_aspects().get(2, renderer.TILE_ASPECT), self.draw_options)
             else:
