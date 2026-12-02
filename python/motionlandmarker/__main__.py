@@ -1,7 +1,7 @@
 """コマンドライン入口．
 
   motionlandmarker                      GUI を起動
-  motionlandmarker import <動画> [出力先] [--multi]
+  motionlandmarker import <動画> [出力先] [--multi] [--depth]
   motionlandmarker doctor               環境（OS，各ライブラリ，カメラ，コーデック）を表示
 """
 from __future__ import annotations
@@ -18,9 +18,6 @@ def cmd_import(args) -> int:
     out = Path(args.output) if args.output else Path.cwd() / "results_data"
     if args.depth:
         from .depth import unavailable_reason
-        if not args.multi:
-            print("--depth は --multi と一緒に指定してください（深度推定は複数人モードの補助）", file=sys.stderr)
-            return 2
         if (reason := unavailable_reason()) is not None:
             print(f"--depth を使えません：{reason}", file=sys.stderr)
             return 2
@@ -67,7 +64,8 @@ def cmd_doctor(args) -> int:
     from .depth import unavailable_reason
     reason = unavailable_reason()
     if reason is None:
-        print("depth: available（深度推定．重みは研究目的に限る．GUI の「深度（研究用）」/ import --depth で使う．ML_DEPTH=off で無効）")
+        print("depth: available（深度推定．全モードで使える．重みは研究目的に限る．GUI の「深度（研究用）」/ import [--multi] --depth で使う．"
+              "ML_DEPTH=off で無効）")
     else:
         print(f"depth: unavailable（{reason}）")
     from .detectors import models_dir, Holistic
@@ -115,7 +113,8 @@ def main(argv=None) -> int:
     p_imp.add_argument("output", nargs="?")
     p_imp.add_argument("--multi", action="store_true", help="複数人モード")
     p_imp.add_argument("--depth", action="store_true",
-                       help="複数人モードで深度推定（Apple Depth Pro 2．研究目的に限る．uv sync --extra depth）を使う．"
+                       help="深度推定（Apple Depth Pro 2．研究目的に限る．uv sync --extra depth）を使う（1 人 / 複数人とも）．"
+                            "1 人モードは距離と肩幅を json/{stem}/{stem}_depth.json に，複数人モードは people.json に書く．"
                             "環境変数 ML_DEPTH=off なら使えない")
     sub.add_parser("doctor", help="環境を表示")
     sub.add_parser("gui", help="GUI を起動（既定）")

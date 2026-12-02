@@ -22,7 +22,7 @@ from .. import renderer
 from ..detectors import MODE_SINGLE, MODE_MULTI, MODE_OVERLAY, MODE_LABELS, MAX_PEOPLE, is_multi
 from ..renderer import DrawOptions
 from ..depth import unavailable_reason as depth_unavailable_reason
-from ..timeline import PeopleTrack, Timeline, recording_parts, variant_path
+from ..timeline import DepthTrack, PeopleTrack, Timeline, depth_text, recording_parts, variant_path
 from .app_icon import app_icon, set_windows_app_id
 from .camera import Camera
 from .graphs import GraphPanel
@@ -44,6 +44,7 @@ class Playback:
     """録画の再生（cv2 で読み，QTimer で進める）．raw / skeleton / overlay の差し替えと非表示に対応．
 
     複数人モードの録画で人物ごとの Box（people.json の bbox / slot）があれば people に読み込む．
+    1 人モードで深度推定を使った録画（{stem}_depth.json）があれば，距離と肩幅を depth に読み込む．
     overlay 表示中は人物ごとの Box を生映像から作り直すため，raw 動画も並行して読む（raw_frame）．
     """
 
@@ -65,6 +66,7 @@ class Playback:
         self.timer.timeout.connect(self._step)
         self.timeline: Timeline | None = None
         self.people: PeopleTrack | None = None
+        self.depth: DepthTrack | None = None
         self.raw_cap: cv2.VideoCapture | None = None
         self.raw_frame: np.ndarray | None = None
         self.size = (16, 9)
@@ -106,6 +108,7 @@ class Playback:
             self.file = url
         self.timeline = Timeline.load_for_video(url)
         self.people = PeopleTrack.load_for_video(url)
+        self.depth = DepthTrack.load_for_video(url) if self.people is None else None
         if self.people is not None and parts and "raw" in self.available:
             self.raw_cap = cv2.VideoCapture(str(variant_path(parts[1], parts[0], "raw")))
         self._open_file(self.file)
@@ -206,6 +209,7 @@ class Playback:
         self.url = None
         self.timeline = None
         self.people = None
+        self.depth = None
 
 
 class MainWindow(QMainWindow):
@@ -312,14 +316,15 @@ class MainWindow(QMainWindow):
                                      "分割: 人物ごとのタイル / 重複: 正規化した全員の骨格を重ね，基準の人（グラフの人物）とのずれを示す")
         self.camera_combo = QComboBox()
         self.camera_combo.currentIndexChanged.connect(self._on_camera_selected)
-        # 深度推定（複数人モードの補助．研究用途のみ．既定はオフ）
+        # 深度推定（全モードの補助．研究用途のみ．既定はオフ）
         self.depth_check = QCheckBox("深度（研究用）")
         reason = depth_unavailable_reason()
         self.depth_check.setEnabled(reason is None)
         self.depth_check.setChecked(reason is None and self.settings.value("depthAssist", "false") == "true")
         self.depth_check.setToolTip(
-            "複数人モードで Apple Depth Pro 2 の深度推定を使う：人物ごとの切り出しで，手前で重なる別の人と後ろの人を塗りつぶし，"
-            "カメラからの距離と肩幅（m）を求める．\n学習済みの重みは非営利の研究目的に限る（Apple Machine Learning Research Model License）．"
+            "Apple Depth Pro 2 の深度推定を使い，カメラからの距離と肩幅（m）を求める．\n"
+            "1人: 距離と肩幅を映像の左上に出す（録画は {名前}_depth.json）\n"
+            "複数人: 人物ごとの切り出しで，手前で重なる別の人と後ろの人を塗りつぶし，人物ごとの距離を枠に出す\n学習済みの重みは非営利の研究目的に限る（Apple Machine Learning Research Model License）．"
             "使えない場面では環境変数 ML_DEPTH=off で無効にできる"
             if reason is None else f"深度推定は使えません：{reason}")
         self.depth_check.toggled.connect(self._on_depth_toggled)
@@ -595,6 +600,8 @@ class MainWindow(QMainWindow):
         self.switching_mode = False
         self.person_mode = mode
         self.settings.setValue("personMode", mode)
+        if self.playback.url is None:
+            self.video.badge_depth = None
         self.slot_histories = {s: M.History() for s in range(1, MAX_PEOPLE + 1)}
         self.history_dirty = True
         self._update_slot_selector()
@@ -609,7 +616,11 @@ class MainWindow(QMainWindow):
         self.frame_seen = True
         self.history_dirty = True
         if self.playback.url is None:
-            self.video.set_tiles(res.image, res.tiles, res.overlay)
+            self.video.set_tiles(res.image, res.tiles, res.overlay, res.depth_view)
+            # 1 人モードの距離と肩幅（深度推定を使っているとき）
+            p = res.frame.person
+            self.video.badge_depth = (depth_text(p.distance_m, p.shoulder_m)
+                                      if not is_multi(self.person_mode) and self.wt.worker.pipeline.depth_enabled else None)
             if self.live_style == "hidden":
                 self.video.message = "映像は非表示（推論と波形は動作中）"
             elif self.video.message and self.video.message.startswith("映像は非表示"):
@@ -634,7 +645,7 @@ class MainWindow(QMainWindow):
         else:
             fps = len(self.inference_times) / 2.0
             pipe = self.wt.worker.pipeline
-            extra = [a for a in (pipe.detector.accel, pipe.depth_status if is_multi(self.person_mode) else "") if a]
+            extra = [a for a in (pipe.detector.accel, pipe.depth_status) if a]
             self.status_label.setText(f"MediaPipe {fps:.1f} fps" + (f"（{' · '.join(extra)}）" if extra else ""))
         self.status_label.setStyleSheet("")
 
@@ -671,6 +682,9 @@ class MainWindow(QMainWindow):
     def _on_depth_toggled(self, on: bool):
         self.settings.setValue("depthAssist", "true" if on else "false")
         self.wt.worker.pipeline.set_depth(on)
+        if not on and self.playback.url is None:
+            self.video.badge_depth = None
+            self.video.update()
         self._update_status()
 
     def _on_mirror_toggled(self, on: bool):
@@ -817,6 +831,8 @@ class MainWindow(QMainWindow):
         self.mirror_check.setVisible(False)
         self.seek_slider.setRange(0, max(0, self.playback.frames - 1))
         self.video.badge_tl = f"再生中: {url.name}" + ("" if self.playback.timeline else "（波形データなし）")
+        if self.playback.depth is None:
+            self.video.badge_depth = None
         self.graph_panel.set_mouse_enabled(True)
         self._update_slot_selector()
         self._load_playback_timeline()
@@ -835,6 +851,7 @@ class MainWindow(QMainWindow):
         self.history_dirty = True
         self.mirror_check.setVisible(True)
         self.video.badge_tl = None
+        self.video.badge_depth = None
         self.video.set_bgr(None)
         self.graph_panel.set_mouse_enabled(False)
         if not self.importing:
@@ -862,6 +879,8 @@ class MainWindow(QMainWindow):
                 count = 1 + max((q.slot for q in people), default=0)
                 aspect = self.video.tile_aspects().get(count, renderer.TILE_ASPECT)
                 tiles = renderer.person_tiles(people, bg, (bg.shape[1], bg.shape[0]), style, aspect=aspect)
+        # 1 人モードで深度推定を使った録画：そのフレームの距離と肩幅
+        self.video.badge_depth = depth_text(*pb.depth.at(pb.index)) if pb.depth is not None else None
         self.video.set_tiles(bgr, tiles, overlay)
         self.video.message = "映像は非表示（波形のみ再生中）" if bgr is None and self.playback.variant == "hidden" else None
 

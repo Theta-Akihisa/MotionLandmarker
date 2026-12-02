@@ -28,6 +28,7 @@ class Processed:
     recorded: int                                # 録画済みフレーム数
     tiles: list[renderer.Tile] = field(default_factory=list)            # 複数人モードの人物ごとの Box（番号順）
     overlay: renderer.Overlay | None = None                              # 複数人（重複）の重ね合わせ
+    depth_view: "D.DepthView | None" = None                             # 1人モードで深度推定を使うときの深度の画像
     slot_metrics: dict[int, dict[str, float]] = field(default_factory=dict)   # 人物番号 -> 指標（複数人モード）
 
 
@@ -38,14 +39,16 @@ class Pipeline:
         self.detector = Detector(mode)
         self.mode = mode
         self.reference_slot = 1                       # 重ね合わせの基準の人（GUI のグラフの人物セレクタ）
-        # 深度推定（複数人モードだけで使う．既定はオフ）．カメラ映像は別スレッドで最新のフレームだけを推定し，
+        # 深度推定（全モード．既定はオフ）．カメラ映像は別スレッドで最新のフレームだけを推定し，
         # 動画の処理（depth_sync = True）は毎フレームその場で推定する
         self.depth_enabled = False
         self.depth_sync = False
         self._depth_async: D.DepthEstimator | None = None
         self._depth_model: D.DepthModel | None = None
         self.depth_used = False                       # 直近のフレームで深度マップを使えたか
-        # カメラ映像では，人どうしの切り出しが重なっているときだけ頻繁に推定する（重なりが無ければ距離の更新だけ）
+        self._depth_view: D.DepthView | None = None   # 直近に作った深度の画像（新しい深度マップが来たときだけ作り直す）
+        # 複数人モードのカメラ映像では，人どうしの切り出しが重なっているときだけ頻繁に推定する（重なりが無ければ距離の更新だけ）．
+        # 1 人モードは距離と肩幅の更新に使い，常に SINGLE_INTERVAL_MS ごと（YOLO が無いので GPU の取り合いは無い）
         self._depth_needed = True
         self._depth_last_submit = -10**9
         self.lock = threading.Lock()
@@ -83,12 +86,12 @@ class Pipeline:
         return "深度：準備中"
 
     def _depth_for(self, bgr: np.ndarray, timestamp_ms: int) -> "D.DepthMap | None":
-        if not self.depth_enabled or not is_multi(self.mode):
+        if not self.depth_enabled:
             if self._depth_async is not None:
                 self._depth_async.close()
                 self._depth_async = None
-            if not self.depth_enabled:
-                self.detector.clear_geometry()
+            self.detector.clear_geometry()
+            self._depth_view = None
             return None
         # このスレッド（YOLO と同じ）で GPU のロックを有効にしてから深度推定を始める
         D.enable_gpu_lock()
@@ -98,11 +101,23 @@ class Pipeline:
             return self._depth_model.estimate(bgr, timestamp_ms)
         if self._depth_async is None:
             self._depth_async = D.DepthEstimator()
-        interval = D.INTERVAL_MS if self._depth_needed else D.IDLE_INTERVAL_MS
+        if is_multi(self.mode):
+            self._depth_async.interval_ms = D.INTERVAL_MS
+            interval = D.INTERVAL_MS if self._depth_needed else D.IDLE_INTERVAL_MS
+        else:
+            interval = self._depth_async.interval_ms = D.SINGLE_INTERVAL_MS
         if timestamp_ms - self._depth_last_submit >= interval or timestamp_ms < self._depth_last_submit:
             self._depth_async.submit(bgr, timestamp_ms)
             self._depth_last_submit = timestamp_ms
         return self._depth_async.latest(timestamp_ms)
+
+    def _latest_depth_view(self, depth: "D.DepthMap | None") -> D.DepthView:
+        """1人モードで映像の右に出す深度の画像．古さに関係なく最新の深度マップから作る（表示だけなので）．
+        新しい深度マップが来たときだけ色付けし直す．まだ無ければ image が None（推定中）."""
+        dm = depth if depth is not None else (self._depth_async.latest_any() if self._depth_async is not None else None)
+        if dm is not None and (self._depth_view is None or self._depth_view.timestamp_ms != dm.timestamp_ms):
+            self._depth_view = D.colorize(dm) or self._depth_view
+        return self._depth_view if self._depth_view is not None else D.DepthView(None)
 
     def reset_timing(self):
         with self.lock:
@@ -151,7 +166,9 @@ class Pipeline:
                 image = renderer.compose(frame, None, (w, h), self.draw_options)
             else:
                 image = renderer.compose(frame, bgr, (w, h), self.draw_options)
-            tiles, overlay = [], None
+            tiles, overlay, depth_view = [], None, None
+            if style != "hidden" and self.depth_enabled and not is_multi(self.mode):
+                depth_view = self._latest_depth_view(depth)
             if style != "hidden":
                 people = frame.numbered_people()
                 if self.mode == MODE_OVERLAY:
@@ -164,9 +181,11 @@ class Pipeline:
                     aspect = self.tile_aspects.get(count, renderer.TILE_ASPECT)
                     tiles = renderer.person_tiles(people, bgr, (w, h), style, self.draw_options, aspect)
             if self.recorder is not None:
+                self.recorder.depth_on |= self.depth_enabled    # 1 人モードの距離と肩幅（{stem}_depth.json）を書くか
                 self.recorder.append(frame, bgr, metrics)
             recorded = self.recorder.frame_count if self.recorder else 0
-        return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay)
+        return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay,
+                         depth_view=depth_view)
 
     def start_recording(self, output_root: Path, stem: str, multi_person: bool = False):
         with self.lock:

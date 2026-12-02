@@ -11,6 +11,11 @@ results_data/
   "world": pose のワールド座標（33 点の x, y, z．メートル．腰の中点が原点）．体の向きの補正（正規化）に使う
   "distance_m" / "shoulder_m": 深度推定を使ったときだけ．カメラから両肩の中点までの奥行きと肩幅（m）
 を持つ（番号の無い古い録画には無い．world は v0.7 以降）．並びは従来どおり先頭が中央の人物．
+
+1 人モードで深度推定を使ったときだけ json/{stem}/{stem}_depth.json を書く（Swift 版と同じ形式）:
+  [{"frame": i, "timestamp_ms": t, "distance_m": 2.31, "shoulder_m": 0.41}, ...]
+  録画の全フレームについて 1 行（frame は pose.json と同じ番号）．値が無いフレームはそのキーを省く
+  （読むときは省略と null の両方を「値なし」とみなす）．複数人モードの距離と肩幅は people.json に書く．
 """
 from __future__ import annotations
 
@@ -132,6 +137,8 @@ class Recorder:
         self._json_hand: list = []
         self._json_pose: list = []
         self._json_people: list = []
+        self._json_depth: list = []
+        self.depth_on = False       # 深度推定を使ったか（Pipeline が設定する．1 人モードで {stem}_depth.json を書く）
 
     def append(self, frame: Frame, background: np.ndarray | None, metrics: dict[str, float]):
         p = frame.person
@@ -156,6 +163,12 @@ class Recorder:
         if self.multi_person:
             people = ([p] if p.has_pose else []) + list(frame.others)
             self._json_people.append({"frame": i, "timestamp_ms": ts, "people": [_person_json(q) for q in people]})
+        else:
+            row = {"frame": i, "timestamp_ms": ts}
+            for key in ("distance_m", "shoulder_m"):
+                if getattr(p, key) is not None:
+                    row[key] = round(float(getattr(p, key)), 4)
+            self._json_depth.append(row)
         self.frame_count += 1
 
     def finish(self):
@@ -169,6 +182,13 @@ class Recorder:
         if self.multi_person:
             with open(self.json_dir / f"{self.stem}_people.json", "w", encoding="utf-8") as f:
                 json.dump(self._json_people, f, indent=2)
+        depth_path = self.json_dir / f"{self.stem}_depth.json"
+        if not self.multi_person and self.depth_on:
+            with open(depth_path, "w", encoding="utf-8") as f:
+                json.dump(self._json_depth, f, indent=2)
+        else:
+            # 同じ名前で深度なしに処理し直したとき，古い距離を再生しないように
+            depth_path.unlink(missing_ok=True)
 
     @property
     def output_paths(self) -> list[Path]:

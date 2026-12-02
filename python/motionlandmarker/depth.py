@@ -1,4 +1,4 @@
-"""深度推定（Apple Depth Pro 2）による複数人モードの補助．任意（uv sync --extra depth）で，既定はオフ．
+"""深度推定（Apple Depth Pro 2）による検出の補助（1 人 / 複数人の全モード）．任意（uv sync --extra depth）で，既定はオフ．
 
 Depth Pro 2（https://github.com/apple-aiml-research/ml-depth-pro-2）は 1 枚の画像から画素ごとの距離
 （カメラの光軸方向の奥行き，メートル）とカメラの焦点距離を推定する．学習済みの重みは
@@ -15,16 +15,20 @@ Apple Machine Learning Research Model License で「非営利の研究目的に�
 - 人物ごとの切り出し（mask_crop）：Holistic に渡す切り出しのうち，他の人の枠の中にある，その人より明らかに奥の画素
   （後ろの人）と，手前で重なっている別の人の画素を塗りつぶす．その人より手前というだけの画素は消さない（前に伸ばした腕は
   0.5〜0.8 m 手前に来るため）．深度の輪郭はぼやけるので，塗る範囲は少し縮めて人の輪郭のまわりを残す．
-  人どうしが重なったときに別の人の手や顔を拾うのを減らす．
+  人どうしが重なったときに別の人の手や顔を拾うのを減らす（複数人モード）．
+- 後ろの人の塗りつぶし（mask_behind，1 人モード．使わない）：画面全体のうち，本人（直前のフレームの姿勢）より
+  明らかに奥の画素を塗りつぶしてから Holistic に渡す．本人の姿勢と手の範囲を手が届く分だけ広げた枠の中は塗らない．
+  録画では効果が無く，遠くの複数人の映像で対象が別の人に変わったため，detectors.SingleDetector.detect の呼び出しを
+  コメントアウトして残している（関数と単体のテストは残す）
 - 体の向きと大きさ（torso_geometry）：両肩とその下の胸の範囲の画素を 3 次元に戻して平面を当てはめ，
   両肩の画素を通る視線と平面の交点を肩の 3 次元位置とする（肩の画素の深度は体の輪郭で背景を拾いやすいため直接は使わない）．
-  そこから体の向き（ヨー），肩幅（m），カメラからの距離（m）を出す．
+  そこから体の向き（ヨー），肩幅（m），カメラからの距離（m）を出す（全モード．1 人モードは {stem}_depth.json に記録）．
 
 カメラは主点が画像の中心のピンホールとみなす（Depth Pro 2 も画角から焦点距離を出しており，主点は扱わない）．
 座標は x 右・y 下・z 奥（光軸方向）．MediaPipe のワールド座標と同じ向きなので，ヨーの符号も揃う．
 
 カメラ映像では推定が 1 枚 160〜250 ms 程度（M5，S モデル，640×360）かかるので，DepthEstimator が別のスレッドで
-最新のフレームだけを INTERVAL_MS ごとに推定し，MAX_AGE_MS より古い結果は使わない（人が動くと位置がずれるため）．
+最新のフレームだけを INTERVAL_MS（1 人モードは SINGLE_INTERVAL_MS）ごとに推定し，MAX_AGE_MS より古い結果は使わない（人が動くと位置がずれるため）．
 PyTorch の MPS（Apple の GPU）は複数のスレッドから同時に使えない（Metal のエラーで落ちる）ので，深度推定を一度でも
 使ったあとの MPS では，YOLO と深度推定が gpu_lock で順番に GPU を使う（使わない人の YOLO には何もしない）．
 重みのダウンロードと読み込みは CPU で行い，GPU への転送だけをロックの中で行う（その間カメラ映像が止まらないように）．
@@ -47,6 +51,7 @@ MODEL = "depthpro2-s"       # 最も小さいモデル（24M パラメータ，�
 DEPTH_WIDTH = 640           # 推定に渡す画像の幅（縦横比は保つ）
 INTERVAL_MS = 500           # カメラ映像で深度を推定する間隔（GPU を YOLO と分け合うため間引く）
 IDLE_INTERVAL_MS = 3000     # 人どうしの切り出しが重なっていないときの間隔（距離の更新だけに使う）
+SINGLE_INTERVAL_MS = 500    # 1 人モードの間隔（YOLO を使わないので GPU の取り合いは無い．距離と肩幅の更新に使う）
 CROP_MARGIN = 0.25          # 切り出しの余白（detectors.MultiDetector.CROP_MARGIN と同じ）
 MAX_AGE_MS = 1000           # これより古い深度マップは使わない（カメラ映像．間隔＋推定時間より長く）
 MAX_DEPTH_M = 50.0          # これより遠い（空など無限遠を含む）画素は無効とする
@@ -58,6 +63,10 @@ OCCLUDER_BAND_M = 0.35      # 別の人の深度 ±これ以内の画素はそ�
 OCCLUDER_AHEAD_M = 0.3      # 別の人がこれ以上手前にいるときだけ，その人の体を塗りつぶす
 EDGE_KEEP = 0.03            # 塗りつぶす範囲を出力画像の幅のこの割合だけ縮める（深度の輪郭はぼやけるので，
                             # 指先や手の縁を背景と見なして消さないよう，人の輪郭のまわりを残す）
+
+# 1 人モードの後ろの人の塗りつぶし（mask_behind）
+KEEP_PAD_SHOULDER = 1.0     # 本人の直前の姿勢の範囲を，肩幅（画像上）のこの倍だけ広げた枠の中は塗らない（手が届く範囲）
+KEEP_PAD_MIN = 0.05         # 広げる幅の下限（出力画像の幅に対する割合）
 
 # 胸の平面（torso_geometry）
 CHEST_DROP = 0.6            # 胸の範囲：両肩から肩幅（画像上）の 0.6 倍だけ下まで
@@ -215,6 +224,7 @@ class DepthEstimator:
         self.error: str | None = None
         self.device = ""
         self.last_ms = 0.0          # 直近の推定にかかった時間
+        self.interval_ms = INTERVAL_MS  # 推定の間隔（Pipeline がモードに応じて変える）
         self._thread = threading.Thread(target=self._run, name="depth", daemon=True)
         self._thread.start()
 
@@ -222,6 +232,11 @@ class DepthEstimator:
         with self._cond:
             self._pending = (bgr, timestamp_ms)
             self._cond.notify()
+
+    def latest_any(self) -> DepthMap | None:
+        """古さに関係なく最新の深度マップ（表示用．位置合わせには latest を使う）."""
+        with self._lock:
+            return self._latest
 
     def latest(self, now_ms: int) -> DepthMap | None:
         """now_ms から見て MAX_AGE_MS 以内の深度マップ．無ければ None."""
@@ -263,7 +278,7 @@ class DepthEstimator:
             with self._lock:
                 self._latest = d
             # GPU を YOLO と分け合うため，次の推定まで間を空ける（その間に来たフレームは最新のものだけ残る）
-            time.sleep(max(0.0, INTERVAL_MS / 1000 - self.last_ms / 1000))
+            time.sleep(max(0.0, self.interval_ms / 1000 - self.last_ms / 1000))
 
 
 def disabled_by_env() -> bool:
@@ -280,6 +295,34 @@ def unavailable_reason() -> str | None:
     if importlib.util.find_spec("depth_pro_2") is None:
         return "depth_pro_2 が入っていません（uv sync --extra multi --extra depth）"
     return None
+
+
+@dataclass
+class DepthView:
+    """1人モードで映像の右に出す深度の画像．image が None ならまだ推定中．near / far は色の範囲 [m]."""
+    image: np.ndarray | None
+    near: float = 0.0
+    far: float = 0.0
+    timestamp_ms: int = -1
+
+
+INVALID_COLOR = (40, 40, 40)        # 深度の無い画素（空など）の色（BGR）
+
+
+def colorize(dm: DepthMap) -> DepthView | None:
+    """深度マップを色付きの画像にする（Swift 版のサイドカーと同じ）．有効な画素の深度の 2〜98 パーセンタイルを
+    近〜遠とし，近いほど赤・黄，遠いほど青（COLORMAP_TURBO を反転）．深度の無い画素は暗い灰色．"""
+    d = dm.depth
+    ok = np.isfinite(d)
+    if ok.sum() < 10:
+        return None
+    near, far = (float(v) for v in np.percentile(d[ok], [2, 98]))
+    far = max(far, near + 1e-3)
+    t = np.zeros(d.shape, np.float32)
+    t[ok] = 1.0 - np.clip((d[ok] - near) / (far - near), 0.0, 1.0)
+    img = cv2.applyColorMap((t * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+    img[~ok] = INVALID_COLOR
+    return DepthView(img, near, far, dm.timestamp_ms)
 
 
 def available() -> bool:
@@ -332,6 +375,38 @@ def mask_crop(dm: DepthMap, crop: tuple[int, int, int, int], frame_size: tuple[i
     return mask
 
 
+def mask_behind(dm: DepthMap, pose: np.ndarray, extra: np.ndarray | None, out_size: tuple[int, int]) -> np.ndarray | None:
+    """1 人モード：画面全体のうち，本人より明らかに奥の画素（後ろを通る人や背景）の真偽 (out_h, out_w) を返す．
+
+    pose は本人の直前のフレームの姿勢（画像の正規化座標 (33, 4)），extra は直前の手などの点（正規化 (N, 2+)）．
+    本人の深度は今の深度マップの胸の範囲から取り，その深度より max(FAR_MARGIN_M, 距離 × FAR_MARGIN_RATIO) 以上奥を塗る．
+    ただし本人の姿勢と手の範囲を肩幅の KEEP_PAD_SHOULDER 倍だけ広げた枠（手が届く範囲）の中は塗らない
+    （複数人モードで背景全体を塗ると遠くの人の手が見つかりにくくなったため，本人のまわりには触らない）．
+    深度の無い画素は塗らず，塗る範囲は EDGE_KEEP だけ縮める．本人の深度が取れなければ None（塗らない）．
+    """
+    own_d = chest_depth(dm, pose)
+    if own_d is None:
+        return None
+    ow, oh = out_size
+    d = cv2.resize(dm.depth, out_size, interpolation=cv2.INTER_NEAREST)
+    far = own_d + max(FAR_MARGIN_M, own_d * FAR_MARGIN_RATIO)
+    with np.errstate(invalid="ignore"):
+        mask = d > far
+    pts = pose[:, :2]
+    if extra is not None and len(extra):
+        pts = np.concatenate([pts, extra[:, :2]])
+    pts = np.clip(pts, 0.0, 1.0) * (ow, oh)
+    shoulder_px = float(np.hypot((pose[11, 0] - pose[12, 0]) * ow, (pose[11, 1] - pose[12, 1]) * oh))
+    pad = max(KEEP_PAD_SHOULDER * shoulder_px, KEEP_PAD_MIN * ow)
+    x1, y1 = (pts.min(axis=0) - pad).astype(int)
+    x2, y2 = np.ceil(pts.max(axis=0) + pad).astype(int)
+    mask[max(0, y1):max(0, y2), max(0, x1):max(0, x2)] = False
+    k = int(round(ow * EDGE_KEEP))
+    if k >= 1 and mask.any():
+        mask = cv2.erode(mask.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)).astype(bool)
+    return mask
+
+
 # ---------------------------------------------------------------- 胸の平面
 
 @dataclass
@@ -345,8 +420,8 @@ class Torso:
     residual_m: float
 
 
-def torso_geometry(dm: DepthMap, pose: np.ndarray) -> Torso | None:
-    """pose（画像の正規化座標 (33, 4)）から胸の範囲を決めて平面を当てはめる．取れなければ None."""
+def _chest_pixels(dm: DepthMap, pose: np.ndarray):
+    """両肩から下の胸の範囲（輪郭を避けて縮めた四角形）の画素．(左肩, 右肩, u, v, 深度) か None."""
     if len(pose) < 13 or pose[11, 3] < 0.5 or pose[12, 3] < 0.5:
         return None
     w, h = dm.size
@@ -362,7 +437,25 @@ def torso_geometry(dm: DepthMap, pose: np.ndarray) -> Torso | None:
     m = np.zeros((h, w), np.uint8)
     cv2.fillPoly(m, [np.round(quad).astype(np.int32)], 1)
     vs, us = np.nonzero(m)
-    z = dm.depth[vs, us]
+    return ls, rs, us, vs, dm.depth[vs, us]
+
+
+def chest_depth(dm: DepthMap, pose: np.ndarray) -> float | None:
+    """胸の範囲の深度の中央値（m）．取れなければ None（胸の平面が当てはまらないときの距離の代わり）."""
+    chest = _chest_pixels(dm, pose)
+    if chest is None:
+        return None
+    z = chest[4][np.isfinite(chest[4])]
+    return float(np.median(z)) if z.size >= MIN_PLANE_PIXELS / 4 else None
+
+
+def torso_geometry(dm: DepthMap, pose: np.ndarray) -> Torso | None:
+    """pose（画像の正規化座標 (33, 4)）から胸の範囲を決めて平面を当てはめる．取れなければ None."""
+    chest = _chest_pixels(dm, pose)
+    if chest is None:
+        return None
+    ls, rs, us, vs, z = chest
+    w, h = dm.size
     ok = np.isfinite(z)
     if ok.sum() < MIN_PLANE_PIXELS:
         return None

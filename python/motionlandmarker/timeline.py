@@ -204,3 +204,53 @@ class PeopleTrack:
                 cur[p.slot] = fr
             prev = cur
         return cls(np.array(ts, np.int64), frames, vals, aspect)
+
+
+class DepthTrack:
+    """1 人モードで深度推定を使った録画（{stem}_depth.json）のフレームごとの距離と肩幅（m．値が無ければ None）."""
+
+    def __init__(self, values: dict[int, tuple[float | None, float | None]]):
+        self.values = values
+
+    def at(self, index: int) -> tuple[float | None, float | None]:
+        return self.values.get(index, (None, None))
+
+    @classmethod
+    def load_for_video(cls, video: Path) -> "DepthTrack | None":
+        parts = recording_parts(video)
+        if parts is None:
+            return None
+        stem, root, _ = parts
+        path = root / "json" / stem / f"{stem}_depth.json"
+        if not path.exists():
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                rows = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return cls.from_rows(rows)
+
+    @classmethod
+    def from_rows(cls, rows) -> "DepthTrack | None":
+        if not isinstance(rows, list):
+            return None
+        values = {}
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            frame = row.get("frame", i)
+            # キーの省略と null はどちらも「値なし」
+            values[int(frame) if isinstance(frame, (int, float)) else i] = (
+                _opt_float(row.get("distance_m")), _opt_float(row.get("shoulder_m")))
+        return cls(values)
+
+
+def depth_text(distance_m: float | None, shoulder_m: float | None) -> str | None:
+    """映像のバッジに出す文字（例：「距離 2.3 m・肩幅 0.41 m」）．値が無ければ None."""
+    parts = []
+    if distance_m is not None:
+        parts.append(f"距離 {distance_m:.1f} m")
+    if shoulder_m is not None:
+        parts.append(f"肩幅 {shoulder_m:.2f} m")
+    return "・".join(parts) or None

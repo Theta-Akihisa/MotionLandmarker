@@ -153,18 +153,66 @@ def _to_person(r, transform=None) -> Person:
     return p
 
 
+GEOMETRY_HOLD_FRAMES = 150     # 深度マップが古いフレームでも，前回の距離と肩幅を使い続けるフレーム数
+
+
 class SingleDetector:
-    """Holistic Landmarker（1 人）."""
+    """Holistic Landmarker（1 人）．
+
+    深度マップを渡されたら（depth.py），胸の平面からカメラからの距離と肩幅（m）を求める．
+    深度マップが無いフレームでも GEOMETRY_HOLD_FRAMES の間は前回の値を使う（表示が点滅しないように）．
+
+    detect の中にコメントアウトして残している処理は，本人の直前のフレームの姿勢から，画面全体のうち本人より明らかに奥の画素を
+    塗りつぶしてから Holistic に渡すもの（depth.mask_behind．本人の手が届く範囲は塗らない）．録画で測ると，対象が別の人へ
+    飛ぶことは塗らなくても少なく（3 本の録画で 1〜2 回）塗っても減らず，遠くの 5 人の映像では塗ると対象が別の（より奥の）
+    人に変わり，手の検出が約半分に減ったため使っていない．
+    """
+
+    PREV_POSE_FRAMES = 5        # これより前に見つけた姿勢は塗りつぶしに使わない（見失った後に別の人を守らないように）
 
     def __init__(self):
         self.lm = Holistic()
+        self.frame_no = 0
+        self.prev: tuple[np.ndarray, np.ndarray, int] | None = None     # 直前の（姿勢，手の点，フレーム）
+        self.geometry: tuple[float | None, int] | None = None      # （距離 m，求めたフレーム）
+        self.shoulder: tuple[float, int] | None = None             # （肩幅 m，求めたフレーム）．平面が当てはまったときだけ
 
     @property
     def accel(self) -> str:
         return f"MediaPipe {self.lm.delegate.upper()}"
 
+    def clear_geometry(self):
+        self.geometry = None
+        self.shoulder = None
+
     def detect(self, rgb: np.ndarray, ts: int, depth: "D.DepthMap | None" = None) -> tuple[Person, list[Person]]:
-        return _to_person(self.lm.detect(rgb, ts)), []
+        self.frame_no += 1
+        image = rgb
+        # 本人より奥の画素の塗りつぶし（使わない．理由はクラスの説明．試すときはコメントを外す）
+        # if (depth is not None and self.prev is not None
+        #         and self.frame_no - self.prev[2] <= self.PREV_POSE_FRAMES):
+        #     mask = D.mask_behind(depth, self.prev[0], self.prev[1], (rgb.shape[1], rgb.shape[0]))
+        #     if mask is not None and mask.any():
+        #         image = rgb.copy()
+        #         image[mask] = 0
+        person = _to_person(self.lm.detect(image, ts))
+        if person.has_pose:
+            hands = [a[:, :2] for a in (person.left_hand, person.right_hand) if len(a)]
+            self.prev = (person.pose.copy(), np.concatenate(hands) if hands else np.zeros((0, 2)), self.frame_no)
+        if not person.has_pose:
+            return person, []
+        if depth is not None:
+            tg = D.torso_geometry(depth, person.pose)
+            # 胸の平面が当てはまらなければ，距離は胸の深度の中央値，肩幅は前回の値（それぞれ GEOMETRY_HOLD_FRAMES まで）
+            dist = tg.distance_m if tg is not None else D.chest_depth(depth, person.pose)
+            if dist is not None:
+                self.geometry = (dist, self.frame_no)
+            if tg is not None:
+                self.shoulder = (tg.shoulder_m, self.frame_no)
+        for key, held in (("distance_m", self.geometry), ("shoulder_m", self.shoulder)):
+            if held is not None and self.frame_no - held[1] <= GEOMETRY_HOLD_FRAMES:
+                setattr(person, key, held[0])
+        return person, []
 
     def close(self):
         self.lm.close()
@@ -225,7 +273,7 @@ class MultiDetector:
     MIN_BOX_HEIGHT = 0.25
     STALE_FRAMES = 30
     CANVAS = 512
-    GEOMETRY_HOLD_FRAMES = 150
+    GEOMETRY_HOLD_FRAMES = GEOMETRY_HOLD_FRAMES
 
     def __init__(self):
         try:
@@ -369,6 +417,8 @@ class Detector:
         """深度推定をやめたら，覚えている距離と肩幅を捨てる."""
         if isinstance(self._impl, MultiDetector):
             self._impl.geometry.clear()
+        elif isinstance(self._impl, SingleDetector):
+            self._impl.clear_geometry()
 
     @property
     def accel(self) -> str:
