@@ -66,8 +66,9 @@ class Pipeline:
             self.previous_by_slot = {}
 
     def set_depth(self, on: bool):
-        """深度推定を使うかどうか（GUI のスレッドから呼ばれるので待たない．別スレッドの停止は次のフレームで行う）."""
-        self.depth_enabled = on
+        """深度推定を使うかどうか（GUI のスレッドから呼ばれるので待たない．別スレッドの停止は次のフレームで行う）．
+        使えない環境（未インストール，ML_DEPTH=off）ではオンにしない．"""
+        self.depth_enabled = on and D.available()
 
     @property
     def depth_status(self) -> str:

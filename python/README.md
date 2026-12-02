@@ -117,6 +117,19 @@ uv sync --extra multi --extra depth
   深度推定をオフにしているときは何もしません
 - 実際のカメラでの動作は未確認です（録画した映像でだけ確かめています）
 
+**使う・使わないの切り替え**：ライセンスの都合で使えない場面に合わせて，次の段階で切り替えられます．
+
+| 段階 | 方法 | 状態 |
+|------|------|------|
+| 入れない | `uv sync --extra multi`（`--extra depth` を付けない） | depth_pro_2 も重みも入らない．「深度（研究用）」は押せない |
+| 入れて使わない（既定） | `uv sync --extra multi --extra depth` | 「深度（研究用）」をオンにしたとき，または `import --multi --depth` のときだけ使う |
+| 環境全体で禁止 | 環境変数 `ML_DEPTH=off`（`0` / `false` / `no` も可） | 入っていても使えない．「深度（研究用）」は押せず，`--depth` はエラーで止まる |
+
+`ML_DEPTH=off` は，商用の場面など研究目的に当たらない使い方をする環境で確実に止めるためのものです
+（例：`ML_DEPTH=off uv run motionlandmarker`．Windows の PowerShell では `$env:ML_DEPTH="off"` を先に実行）．
+使えるかどうかと，使えない理由は `uv run motionlandmarker doctor` で確認できます．
+前回オンにしていても，`ML_DEPTH=off` の間はオフで起動します（設定自体は消さないので，外すと元に戻ります）．
+
 **ライセンス**：Depth Pro 2 のコードは Apple のサンプルコードのライセンスです．学習済みの重みは
 Apple Machine Learning Research Model License で，**非営利の研究目的に限って**使えます（商用の製品・サービスでは使えません）．
 重みはこのリポジトリにも配布物にも含めず，使う人の環境で初回にダウンロードされます．

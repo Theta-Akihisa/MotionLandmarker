@@ -5,6 +5,12 @@ Depth Pro 2（https://github.com/apple-aiml-research/ml-depth-pro-2）は 1 枚�
 Apple Machine Learning Research Model License で「非営利の研究目的に限る」（初回に自動でダウンロードされる）．
 "Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement."
 
+使うかどうかの切り替え（ライセンスの都合で，使えない場面では確実に止められるように）:
+- 入れない：uv sync で --extra depth を付けなければ depth_pro_2 も重みも入らない
+- 入れても既定はオフ：GUI の「深度（研究用）」か，動画の処理の --depth を指定したときだけ使う
+- 環境全体で禁止：環境変数 ML_DEPTH=off（0 / false / no も可）を設定すると，入っていても使えない
+  （GUI のチェックは押せず，--depth はエラー．Pipeline.set_depth も受け付けない）
+
 使い方:
 - 人物ごとの切り出し（mask_crop）：Holistic に渡す切り出しのうち，他の人の枠の中にある，その人より明らかに奥の画素
   （後ろの人）と，手前で重なっている別の人の画素を塗りつぶす．その人より手前というだけの画素は消さない（前に伸ばした腕は
@@ -260,10 +266,24 @@ class DepthEstimator:
             time.sleep(max(0.0, INTERVAL_MS / 1000 - self.last_ms / 1000))
 
 
-def available() -> bool:
-    """depth_pro_2 が入っているか（読み込まずに調べる）."""
+def disabled_by_env() -> bool:
+    """環境変数 ML_DEPTH で深度推定を禁止しているか."""
+    import os
+    return os.environ.get("ML_DEPTH", "").strip().lower() in ("off", "0", "false", "no")
+
+
+def unavailable_reason() -> str | None:
+    """深度推定を使えない理由（使えるなら None）．depth_pro_2 は読み込まずに調べる."""
     import importlib.util
-    return importlib.util.find_spec("depth_pro_2") is not None
+    if disabled_by_env():
+        return "環境変数 ML_DEPTH=off で無効にされています"
+    if importlib.util.find_spec("depth_pro_2") is None:
+        return "depth_pro_2 が入っていません（uv sync --extra multi --extra depth）"
+    return None
+
+
+def available() -> bool:
+    return unavailable_reason() is None
 
 
 # ---------------------------------------------------------------- 人物ごとの切り出し
