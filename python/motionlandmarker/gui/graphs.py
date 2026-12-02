@@ -59,17 +59,14 @@ class ChartWidget(QWidget):
         self.plot.setMinimumHeight(120)
         self.plot.setMaximumHeight(140)
         self.plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        lo, hi = chart.y_range
-        self.plot.setYRange(lo, hi, padding=0.02)   # 端の目盛り（上限・下限）が消えないよう少し余白を取る
         self.plot.setMouseEnabled(x=True, y=False)
         self.plot.hideButtons()
         self.plot.disableAutoRange()   # 横軸は setXRange で明示的に決める（データ更新で勝手に広がらないように）
         self.plot.showGrid(x=False, y=True, alpha=0.3)
         self.plot.getAxis("bottom").setStyle(showValues=False)
-        self.plot.getAxis("left").setTicks([[(lo, f"{lo:g}"), ((lo + hi) / 2, f"{(lo + hi) / 2:g}"), (hi, f"{hi:g}")]])
         self.plot.getAxis("left").setWidth(48)
-        pad = (hi - lo) * 0.02
-        self.plot.getPlotItem().getViewBox().setLimits(yMin=lo - pad, yMax=hi + pad)
+        self.normalized = None
+        self.set_normalized(False)
         self.curves = {}
         for k in chart.kinds:
             c = pg.PlotDataItem(pen=pg.mkPen(_qcolor(Palette.for_kind(k)), width=2), connect="finite")
@@ -84,6 +81,20 @@ class ChartWidget(QWidget):
         lay.addLayout(head)
         lay.addWidget(self.plot)
         self.setStyleSheet("ChartWidget { background: palette(alternate-base); border-radius: 10px; }")
+
+    def set_normalized(self, on: bool):
+        """複数人モードの正規化した指標（肩幅単位）を出すときは縦軸の範囲と見出しを切り替える."""
+        if on == self.normalized:
+            return
+        self.normalized = on
+        self.title_label.setText(self.chart.title_for(on))
+        lo, hi = self.chart.y_range_for(on)
+        vb = self.plot.getPlotItem().getViewBox()
+        pad = (hi - lo) * 0.02
+        vb.setLimits(yMin=None, yMax=None)
+        self.plot.setYRange(lo, hi, padding=0.02)   # 端の目盛り（上限・下限）が消えないよう少し余白を取る
+        self.plot.getAxis("left").setTicks([[(lo, f"{lo:g}"), ((lo + hi) / 2, f"{(lo + hi) / 2:g}"), (hi, f"{hi:g}")]])
+        vb.setLimits(yMin=lo - pad, yMax=hi + pad)
 
     def set_kind_visible(self, kind: str, on: bool):
         if on:
@@ -168,6 +179,10 @@ class GraphPanel(QWidget):
     def set_mode(self, mode: str):
         self.mode = mode
         self._apply_visibility()
+
+    def set_normalized(self, on: bool):
+        for w in self.widgets.values():
+            w.set_normalized(on)
 
     def set_chart_hidden(self, chart_id: str, hidden: bool):
         (self.hidden_charts.add if hidden else self.hidden_charts.discard)(chart_id)

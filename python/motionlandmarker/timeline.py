@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from .landmarks import Frame, Person, POSE_COUNT, FACE_COUNT, HAND_COUNT
@@ -128,13 +129,17 @@ class PeopleTrack:
 
     frames[i] は動画の i フレーム目（== CSV の行）に写っている人物（Person．slot と bbox 付き）．
     slot_values は人物番号 -> 指標の時系列（kind -> float32，NaN = その人がいない / 未検出）．
-    people.json にはワールド座標が無いため，人物ごとの体のヨーは出ない（ロールは画像座標から出す）．
+    位置と向きの指標はライブと同じく正規化した座標から出す（normalize.py．動画の縦横比を使う）．
+    ワールド座標（"world"）の無い古い録画では，人物ごとの体のヨーは出ず（ロールは画像座標から出す），
+    正規化の体の向きの補正も画像の奥行きで代用する．
     """
 
-    def __init__(self, timestamps: np.ndarray, frames: list[list[Person]], slot_values: dict[int, dict[str, np.ndarray]]):
+    def __init__(self, timestamps: np.ndarray, frames: list[list[Person]], slot_values: dict[int, dict[str, np.ndarray]],
+                 aspect: float = 16 / 9):
         self.timestamps = timestamps
         self.frames = frames
         self.slot_values = slot_values
+        self.aspect = aspect          # 動画の幅 / 高さ（重ね合わせの正規化に使う）
 
     def __len__(self):
         return len(self.frames)
@@ -157,10 +162,13 @@ class PeopleTrack:
                 rows = json.load(f)
         except (OSError, ValueError):
             return None
-        return cls.from_rows(rows)
+        cap = cv2.VideoCapture(str(video))
+        w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        cap.release()
+        return cls.from_rows(rows, w / h if w > 0 and h > 0 else 16 / 9)
 
     @classmethod
-    def from_rows(cls, rows: list) -> "PeopleTrack | None":
+    def from_rows(cls, rows: list, aspect: float = 16 / 9) -> "PeopleTrack | None":
         ts, frames = [], []
         any_slot = False
         for row in rows:
@@ -171,7 +179,8 @@ class PeopleTrack:
                     continue
                 slot = int(slot)
                 any_slot = True
-                people.append(Person(pose=_json_points(d.get("pose"), 4), face=_json_points(d.get("face"), 3),
+                people.append(Person(pose=_json_points(d.get("pose"), 4), pose_world=_json_points(d.get("world"), 3),
+                                     face=_json_points(d.get("face"), 3),
                                      left_hand=_json_points(d.get("left"), 3), right_hand=_json_points(d.get("right"), 3),
                                      bbox=tuple(float(v) for v in bbox), slot=slot))
             ts.append(int(row.get("timestamp_ms", 0)))
@@ -185,8 +194,8 @@ class PeopleTrack:
             cur = {}
             for p in people:
                 fr = Frame(timestamp_ms=t, person=p)
-                for k, v in M.compute(fr, prev.get(p.slot)).items():
+                for k, v in M.compute(fr, prev.get(p.slot), aspect=aspect).items():
                     vals[p.slot][k][i] = v
                 cur[p.slot] = fr
             prev = cur
-        return cls(np.array(ts, np.int64), frames, vals)
+        return cls(np.array(ts, np.int64), frames, vals, aspect)

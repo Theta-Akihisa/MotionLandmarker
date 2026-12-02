@@ -8,7 +8,8 @@ results_data/
 {stem}_people.json の各人物エントリは pose / face / left / right に加えて，
   "bbox": [x, y, w, h]（人物の枠．元画像に対する正規化 0〜1）
   "slot": 人物番号（1 始まり．フレームをまたいで同じ人は同じ番号）
-を持つ（番号の無い古い録画には無い）．並びは従来どおり先頭が中央の人物．
+  "world": pose のワールド座標（33 点の x, y, z．メートル．腰の中点が原点）．体の向きの補正（正規化）に使う
+を持つ（番号の無い古い録画には無い．world は v0.7 以降）．並びは従来どおり先頭が中央の人物．
 """
 from __future__ import annotations
 
@@ -83,6 +84,8 @@ def _person_json(q: Person) -> dict:
     if q.bbox is not None and q.slot > 0:
         d["bbox"] = [float(v) for v in q.bbox]
         d["slot"] = int(q.slot)
+        if len(q.pose_world) == POSE_COUNT:
+            d["world"] = _xyz_json(q.pose_world, POSE_COUNT)
     return d
 
 
