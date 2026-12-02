@@ -140,8 +140,7 @@ Xcode の自動署名でビルドしている限り，署名は安定してい�
 - **重ね合わせ（複数人（重複））**：基準の人を太く，他の人を半透明で重ねます．他の人は上腕・前腕・手のひら・顔の幅を基準の人に
   そろえ（向きだけを残す），体格の違いではなく関節の角度の違いが見えるようにしています．基準の人から肩幅の 15% 以上離れた
   肘・手首・人差し指・鼻に輪を付け，骨の向きの差が 15° 以上の部位を図の下に表示します
-- Python 版では，複数人モードの補助に Apple の深度推定モデル Depth Pro 2 を使えます（既定はオフ・研究用途に限る．
-  人どうしが重なったときの切り出しの改善と，カメラからの距離・肩幅（m）の推定．詳しくは `python/README.md` の「深度推定」）
+- 深度推定（Depth Pro 2）を使うと，人どうしが重なったときの切り出しが改善し，カメラからの距離と肩幅（m）がわかります（次の節）
 - `{stem}_people.json` の各人物には，正規化に使うワールド座標（`"world"`）も保存します．`"world"` の無い以前の録画では，
   体の向きを画像の奥行きで代用するため，向きの補正が粗くなります
 
@@ -161,6 +160,39 @@ AGPL-3.0 のためコードは使わず，手法だけを参考にしていま�
 - **速度**：人数に比例して遅くなる（2人で 10 fps 前後）
 
 複数人で撮影した映像での検証結果に応じて，追跡 ID による対象の固定，しきい値の調整，切り出し余白の見直しを行う予定です．
+
+### 深度推定（任意・研究用）
+
+Apple の深度推定モデル [Depth Pro 2](https://github.com/apple-aiml-research/ml-depth-pro-2)（画素ごとのカメラからの距離を
+メートルで推定する）を，すべてのモード（1人 / 複数人（分割）/ 複数人（重複））の補助に使えます．既定はオフで，
+上部バーの人数の下にある「深度（研究用）」でオンにします．Swift 版と Python 版で同じ処理です（Swift 版は推論のサイドカー
+`landmarker/depth_assist.py` で行う）．
+
+- **距離と肩幅（全モード）**：両肩とその下の胸の範囲に平面を当てはめ，カメラからの距離と肩幅（m）を求めます．
+  1人モードは映像の隅に「距離 1.1 m・肩幅 0.39 m」，複数人モードは人物タイルと全体映像の枠に「1人目 3.1 m」と表示します．
+  記録は，1人モードは `json/{stem}/{stem}_depth.json`（フレームごとの `distance_m` / `shoulder_m`．深度推定を使ったときだけ），
+  複数人モードは `{stem}_people.json` の各人物の `"distance_m"` / `"shoulder_m"` です．録画の再生でも表示します
+- **深度の画像（1人モード）**：映像エリアを 2 マスにし，映像の右に深度の画像を出します（近いほど赤・黄，遠いほど青．
+  見出しに「深度（近 1.0 m・遠 2.2 m）」）．ライブと動画の処理中だけで，録画の再生では深度マップが残っていないので出しません
+- **人物ごとの切り出し（複数人モード）**：他の人の枠の中で，手前で重なっている別の人と，その人より奥の画素を塗りつぶしてから
+  Holistic に渡し，別の人の顔や手を拾うのを減らします（重なりの多い録画で他の人の顔 43 → 0）
+- 1人モードで「本人より奥の画素を塗る」ことも試しましたが，遠くに人が並ぶ録画で Holistic が奥の人を拾うようになり
+  手の検出がほぼ半分になったため，使っていません
+- 胸の平面から求めた体の向きはワールド座標より揺れが大きかったため，正規化には使っていません
+- 推定は M5 の Mac で 1 枚 50〜250 ms です．カメラ映像では別のスレッドで間引いて推定し（1人モードは 0.5 秒ごと，
+  複数人モードは重なりがあれば 0.5 秒・なければ 3 秒ごと），動画の処理では毎フレーム推定します．
+  測定値は `python/README.md` の「深度推定」を見てください
+
+**入れ方と禁止**：学習済みの重みは Apple Machine Learning Research Model License で，**非営利の研究目的に限って**使えます．
+重みはリポジトリにも .app にも含めず，初回の推定時にダウンロードされます．
+"Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement."
+
+- Swift 版：依存関係（depth_pro_2）は既定では入りません．「深度（研究用）」を初めてオンにしたときに，サイドカーの環境へ
+  `uv sync --extra depth` で入れます
+- Python 版：`uv sync --extra multi --extra depth` で入れます（入れなければ「深度（研究用）」は押せません）
+- 環境全体で禁止：環境変数 `ML_DEPTH=off`（`0` / `false` / `no` も可）．Swift 版は Finder から起動すると環境変数が渡らないので，
+  `defaults write Theta-Akihisa.MotionLandmarker depthDisabled -bool true` でも禁止できます．禁止中は「深度（研究用）」が押せず，
+  前回オンでもオフで起動し，動画の処理でも使いません
 
 ## 録画
 
@@ -302,6 +334,7 @@ xattr -dr com.apple.quarantine /Applications/MotionLandmarker.app
 |------|------|
 | `MotionLandmarker/` | Swift ソース |
 | `landmarker/` | Python サイドカー（`landmarker.py`，`pyproject.toml`，`uv.lock`，`models/`） |
+| `landmarker/depth_assist.py` | サイドカーの深度推定（Depth Pro 2．任意・研究用）．Python 版 `python/motionlandmarker/depth.py` と同じ処理 |
 | `landmarker/models/holistic_landmarker.task` | MediaPipe のモデル．無ければ初回起動時にダウンロードされる |
 | `design/icon/` | アプリアイコンの元データ（`AppIcon.svg`，Windows 用の `AppIcon-windows.svg`，Icon Composer 用の背景と線の層） |
 | `scripts/release.sh` | 配布用 .app のビルドと zip 化 |
