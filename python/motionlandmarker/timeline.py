@@ -124,6 +124,10 @@ def _json_points(rows, cols: int) -> np.ndarray:
     return np.array([[r.get(k, 0.0) for k in keys] for r in rows], np.float64)
 
 
+def _opt_float(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) else None
+
+
 class PeopleTrack:
     """複数人モードの録画（{stem}_people.json）の人物ごとの Box と指標．
 
@@ -182,7 +186,8 @@ class PeopleTrack:
                 people.append(Person(pose=_json_points(d.get("pose"), 4), pose_world=_json_points(d.get("world"), 3),
                                      face=_json_points(d.get("face"), 3),
                                      left_hand=_json_points(d.get("left"), 3), right_hand=_json_points(d.get("right"), 3),
-                                     bbox=tuple(float(v) for v in bbox), slot=slot))
+                                     bbox=tuple(float(v) for v in bbox), slot=slot,
+                                     distance_m=_opt_float(d.get("distance_m")), shoulder_m=_opt_float(d.get("shoulder_m"))))
             ts.append(int(row.get("timestamp_ms", 0)))
             frames.append(sorted(people, key=lambda p: p.slot))
         if not any_slot:

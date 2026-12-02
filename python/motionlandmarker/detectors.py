@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from .landmarks import Frame, Person
+from . import depth as D
 
 MODEL_BASE = "https://storage.googleapis.com/mediapipe-models/"
 MODELS = {
@@ -162,7 +163,7 @@ class SingleDetector:
     def accel(self) -> str:
         return f"MediaPipe {self.lm.delegate.upper()}"
 
-    def detect(self, rgb: np.ndarray, ts: int) -> tuple[Person, list[Person]]:
+    def detect(self, rgb: np.ndarray, ts: int, depth: "D.DepthMap | None" = None) -> tuple[Person, list[Person]]:
         return _to_person(self.lm.detect(rgb, ts)), []
 
     def close(self):
@@ -224,6 +225,7 @@ class MultiDetector:
     MIN_BOX_HEIGHT = 0.25
     STALE_FRAMES = 30
     CANVAS = 512
+    GEOMETRY_HOLD_FRAMES = 150
 
     def __init__(self):
         try:
@@ -242,6 +244,9 @@ class MultiDetector:
         self.yolo = YOLO(str(models_dir() / "yolo11n.pt"))  # 無ければ ultralytics が同じ場所へダウンロードする
         self.holistics: dict[int, list] = {}
         self.assigner = SlotAssigner()
+        # 深度推定で求めた追跡 ID ごとの（距離 m，肩幅 m，求めたフレーム）．深度マップが古いフレームでも
+        # GEOMETRY_HOLD_FRAMES の間は使い続ける（距離はゆっくりしか変わらず，表示が点滅しないように）
+        self.geometry: dict[int, tuple[float | None, float | None, int]] = {}
         self.frame_no = 0
 
     @property
@@ -260,24 +265,33 @@ class MultiDetector:
     def _drop_stale(self):
         for tid in [t for t, (_, seen) in self.holistics.items() if self.frame_no - seen > self.STALE_FRAMES]:
             self.holistics.pop(tid)[0].close()
+        for tid in [t for t, (_, _, f) in self.geometry.items() if self.frame_no - f > self.GEOMETRY_HOLD_FRAMES]:
+            del self.geometry[tid]
 
-    def detect(self, rgb: np.ndarray, ts: int) -> tuple[Person, list[Person]]:
+    def detect(self, rgb: np.ndarray, ts: int, depth: "D.DepthMap | None" = None) -> tuple[Person, list[Person]]:
+        """depth（深度マップ）があれば，切り出しの奥の画素と手前で重なる別の人を塗りつぶしてから Holistic に渡し，
+        人物ごとにカメラからの距離と肩幅（m）を求める（depth.py）."""
         self.frame_no += 1
         h, w = rgb.shape[:2]
         # 検出数は信頼度の高い順に最大 MAX_PEOPLE 人まで
-        res = self.yolo.track(rgb[:, :, ::-1], persist=True, classes=[0], conf=self.MIN_CONF,
-                              device=self.device, verbose=False, imgsz=640, max_det=MAX_PEOPLE,
-                              # 半精度は CUDA のときだけ指定する（それ以外で渡すと非推奨の警告が出る）
-                              **({"half": True} if self.device == "cuda" else {}))[0]
+        with D.gpu_lock(self.device):     # MPS は深度推定のスレッドと同時に使えない
+            res = self.yolo.track(rgb[:, :, ::-1], persist=True, classes=[0], conf=self.MIN_CONF,
+                                  device=self.device, verbose=False, imgsz=640, max_det=MAX_PEOPLE,
+                                  # 半精度は CUDA のときだけ指定する（それ以外で渡すと非推奨の警告が出る）
+                                  **({"half": True} if self.device == "cuda" else {}))[0]
+            boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None and len(res.boxes) > 0 else None
+            track_ids = res.boxes.id.cpu().numpy() if boxes is not None and res.boxes.id is not None else None
         people: list[tuple[float, Person, int]] = []
-        if res.boxes is not None and len(res.boxes) > 0:
-            boxes = res.boxes.xyxy.cpu().numpy()
+        if boxes is not None:
             # 追跡 ID が未確定のフレームでは負の仮 ID を使う（本物の ID と衝突させない）
-            ids = ([int(t) for t in res.boxes.id.cpu().numpy()] if res.boxes.id is not None
-                   else [-1 - i for i in range(len(boxes))])
+            ids = ([int(t) for t in track_ids] if track_ids is not None else [-1 - i for i in range(len(boxes))])
+            cands = []
             for (x1, y1, x2, y2), tid in zip(boxes, ids):
                 if (y2 - y1) / h < self.MIN_BOX_HEIGHT:
                     continue
+                norm = (float(x1 / w), float(y1 / h), float((x2 - x1) / w), float((y2 - y1) / h))
+                cands.append((x1, y1, x2, y2, tid, norm, depth.person_depth(norm) if depth is not None else None))
+            for x1, y1, x2, y2, tid, norm, pd in cands:
                 mw, mh = (x2 - x1) * self.CROP_MARGIN, (y2 - y1) * self.CROP_MARGIN
                 cx1, cy1 = int(max(0, x1 - mw)), int(max(0, y1 - mh))
                 cx2, cy2 = int(min(w, x2 + mw)), int(min(h, y2 + mh))
@@ -289,6 +303,10 @@ class MultiDetector:
                 rw, rh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
                 canvas = np.zeros((self.CANVAS, self.CANVAS, 3), np.uint8)
                 canvas[:rh, :rw] = cv2.resize(crop, (rw, rh), interpolation=cv2.INTER_AREA)
+                if pd is not None:
+                    others = [(o[5], o[6]) for o in cands if o[4] != tid and o[6] is not None]
+                    mask = D.mask_crop(depth, (cx1, cy1, cx2, cy2), (w, h), (norm, pd), others, (rw, rh))
+                    canvas[:rh, :rw][mask] = 0
                 r = self._holistic(int(tid)).detect(canvas, ts)
                 if not r.pose_landmarks:
                     continue
@@ -301,7 +319,14 @@ class MultiDetector:
                     a[:, 2] = a[:, 2] * kx
 
                 person = _to_person(r, to_full)
-                person.bbox = (float(x1 / w), float(y1 / h), float((x2 - x1) / w), float((y2 - y1) / h))
+                person.bbox = norm
+                if depth is not None:
+                    tg = D.torso_geometry(depth, person.pose)
+                    person.distance_m = tg.distance_m if tg is not None else pd
+                    person.shoulder_m = tg.shoulder_m if tg is not None else None
+                    self.geometry[int(tid)] = (person.distance_m, person.shoulder_m, self.frame_no)
+                elif (g := self.geometry.get(int(tid))) is not None and self.frame_no - g[2] <= self.GEOMETRY_HOLD_FRAMES:
+                    person.distance_m, person.shoulder_m = g[0], g[1]
                 people.append((abs((x1 + x2) / 2 / w - 0.5), person, tid))
         self._drop_stale()
         # 人物番号は骨格が取れた人物（= Box を出す人物）にだけ割り当てる（取れなかった人は「見えていない」扱い）
@@ -340,6 +365,11 @@ class Detector:
         if self._impl is None:
             self._impl = MultiDetector() if is_multi(self.mode) else SingleDetector()
 
+    def clear_geometry(self):
+        """深度推定をやめたら，覚えている距離と肩幅を捨てる."""
+        if isinstance(self._impl, MultiDetector):
+            self._impl.geometry.clear()
+
     @property
     def accel(self) -> str:
         """使っている演算装置の表示（例: "MediaPipe GPU · YOLO CUDA"）．まだ作っていなければ空."""
@@ -351,14 +381,14 @@ class Detector:
             self.close()
         self.mode = mode
 
-    def detect(self, rgb: np.ndarray, ts: int) -> Frame:
+    def detect(self, rgb: np.ndarray, ts: int, depth: "D.DepthMap | None" = None) -> Frame:
         if self._last_shape is not None and rgb.shape[:2] != self._last_shape:
             self.close()
         self._last_shape = rgb.shape[:2]
         self._ensure()
         ts = max(int(ts), self._last_ts + 1)
         self._last_ts = ts
-        person, others = self._impl.detect(np.ascontiguousarray(rgb), ts)
+        person, others = self._impl.detect(np.ascontiguousarray(rgb), ts, depth)
         return Frame(timestamp_ms=ts, person=person, others=others)
 
     def close(self):

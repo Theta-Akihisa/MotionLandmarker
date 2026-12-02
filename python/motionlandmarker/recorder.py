@@ -9,6 +9,7 @@ results_data/
   "bbox": [x, y, w, h]（人物の枠．元画像に対する正規化 0〜1）
   "slot": 人物番号（1 始まり．フレームをまたいで同じ人は同じ番号）
   "world": pose のワールド座標（33 点の x, y, z．メートル．腰の中点が原点）．体の向きの補正（正規化）に使う
+  "distance_m" / "shoulder_m": 深度推定を使ったときだけ．カメラから両肩の中点までの奥行きと肩幅（m）
 を持つ（番号の無い古い録画には無い．world は v0.7 以降）．並びは従来どおり先頭が中央の人物．
 """
 from __future__ import annotations
@@ -86,6 +87,9 @@ def _person_json(q: Person) -> dict:
         d["slot"] = int(q.slot)
         if len(q.pose_world) == POSE_COUNT:
             d["world"] = _xyz_json(q.pose_world, POSE_COUNT)
+        for key in ("distance_m", "shoulder_m"):
+            if getattr(q, key) is not None:
+                d[key] = round(float(getattr(q, key)), 4)
     return d
 
 

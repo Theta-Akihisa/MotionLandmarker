@@ -9,7 +9,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .detectors import Detector, MODE_SINGLE, MODE_OVERLAY
+from .detectors import Detector, MODE_SINGLE, MODE_OVERLAY, is_multi
+from . import depth as D
 from .landmarks import Frame
 from .recorder import Recorder
 from . import metrics as M
@@ -37,6 +38,16 @@ class Pipeline:
         self.detector = Detector(mode)
         self.mode = mode
         self.reference_slot = 1                       # 重ね合わせの基準の人（GUI のグラフの人物セレクタ）
+        # 深度推定（複数人モードだけで使う．既定はオフ）．カメラ映像は別スレッドで最新のフレームだけを推定し，
+        # 動画の処理（depth_sync = True）は毎フレームその場で推定する
+        self.depth_enabled = False
+        self.depth_sync = False
+        self._depth_async: D.DepthEstimator | None = None
+        self._depth_model: D.DepthModel | None = None
+        self.depth_used = False                       # 直近のフレームで深度マップを使えたか
+        # カメラ映像では，人どうしの切り出しが重なっているときだけ頻繁に推定する（重なりが無ければ距離の更新だけ）
+        self._depth_needed = True
+        self._depth_last_submit = -10**9
         self.lock = threading.Lock()
         self.recorder: Recorder | None = None
         self.previous: Frame | None = None
@@ -53,6 +64,44 @@ class Pipeline:
             self.mode = mode
             self.previous = None
             self.previous_by_slot = {}
+
+    def set_depth(self, on: bool):
+        """深度推定を使うかどうか（GUI のスレッドから呼ばれるので待たない．別スレッドの停止は次のフレームで行う）."""
+        self.depth_enabled = on
+
+    @property
+    def depth_status(self) -> str:
+        """状態表示用（例：「深度 CPU 160 ms」．使えなければその理由）."""
+        if not self.depth_enabled:
+            return ""
+        a = self._depth_async
+        if a is not None and a.error:
+            return "深度：使えません"
+        if a is not None and a.last_ms:
+            return f"深度 {a.last_ms:.0f} ms"
+        return "深度：準備中"
+
+    def _depth_for(self, bgr: np.ndarray, timestamp_ms: int) -> "D.DepthMap | None":
+        if not self.depth_enabled or not is_multi(self.mode):
+            if self._depth_async is not None:
+                self._depth_async.close()
+                self._depth_async = None
+            if not self.depth_enabled:
+                self.detector.clear_geometry()
+            return None
+        # このスレッド（YOLO と同じ）で GPU のロックを有効にしてから深度推定を始める
+        D.enable_gpu_lock()
+        if self.depth_sync:
+            if self._depth_model is None:
+                self._depth_model = D.DepthModel()
+            return self._depth_model.estimate(bgr, timestamp_ms)
+        if self._depth_async is None:
+            self._depth_async = D.DepthEstimator()
+        interval = D.INTERVAL_MS if self._depth_needed else D.IDLE_INTERVAL_MS
+        if timestamp_ms - self._depth_last_submit >= interval or timestamp_ms < self._depth_last_submit:
+            self._depth_async.submit(bgr, timestamp_ms)
+            self._depth_last_submit = timestamp_ms
+        return self._depth_async.latest(timestamp_ms)
 
     def reset_timing(self):
         with self.lock:
@@ -76,7 +125,10 @@ class Pipeline:
         small = cv2.resize(bgr, (iw, ih), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         with self.lock:
-            frame = self.detector.detect(rgb, timestamp_ms)
+            depth = self._depth_for(bgr, timestamp_ms)
+            self.depth_used = depth is not None
+            frame = self.detector.detect(rgb, timestamp_ms, depth)
+            self._depth_needed = D.crops_overlap([p.bbox for p in frame.numbered_people() if p.bbox is not None])
             frame.timestamp_ms = timestamp_ms   # 単調補正された値ではなく元の時刻を記録する
             self.frame_size = (w, h)
             metrics = M.compute(frame, self.previous)
@@ -103,7 +155,7 @@ class Pipeline:
                 people = frame.numbered_people()
                 if self.mode == MODE_OVERLAY:
                     # 全体映像の枠だけを出す（Box の画像は使わない）．重ね合わせはマス 2 つ（全体映像＋重ね合わせ）
-                    tiles = [renderer.Tile(q.slot, q.bbox, None) for q in people if q.bbox is not None]
+                    tiles = [renderer.Tile(q.slot, q.bbox, None, q.distance_m) for q in people if q.bbox is not None]
                     aspect = self.tile_aspects.get(2, renderer.TILE_ASPECT)
                     overlay = renderer.overlay_view(people, w / h, self.reference_slot, aspect, self.draw_options)
                 else:
@@ -130,3 +182,6 @@ class Pipeline:
         self.stop_recording()
         with self.lock:
             self.detector.close()
+            if self._depth_async is not None:
+                self._depth_async.close()
+                self._depth_async = None

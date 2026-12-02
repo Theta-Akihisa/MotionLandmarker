@@ -21,6 +21,7 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     pipeline.fps_hint = fps
     pipeline.reset_tracking()   # ライブで振った人物番号・追跡を持ち込まない
+    pipeline.depth_sync = True  # 深度推定を使うなら毎フレームその場で推定する（カメラ映像のように間引かない）
     stem = Path(video).stem
     sent = 0
     recorder_started = False
@@ -44,6 +45,7 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
             if progress is not None:
                 progress(sent, max(total, sent))
     finally:
+        pipeline.depth_sync = False
         cap.release()
         pipeline.reset_tracking()
     if sent == 0:

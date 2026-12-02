@@ -21,6 +21,9 @@ class Person:
     # 複数人モードのみ：人物の枠（元画像に対する正規化 x, y, w, h）と人物番号（1 始まり．0 = 番号なし）
     bbox: tuple[float, float, float, float] | None = None
     slot: int = 0
+    # 深度推定を使ったときだけ：カメラから両肩の中点までの奥行きと肩幅（m）
+    distance_m: float | None = None
+    shoulder_m: float | None = None
 
     @property
     def has_pose(self) -> bool: return len(self.pose) == POSE_COUNT
