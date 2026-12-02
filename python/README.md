@@ -92,6 +92,36 @@ Windows と Linux（x86_64）では CUDA 版の PyTorch（数 GB）が入りま�
 切り替えられます．人物ごとのグラフの指標は正規化した座標（両肩の中点が原点，肩幅 = 1）から計算します．
 正規化の手順と参考文献，既知の制約（人同士の重なり，中央の人の入れ替わりなど）は上位フォルダの README を見てください．
 
+## 深度推定（任意・研究用）
+
+複数人モードでは，Apple の深度推定モデル [Depth Pro 2](https://github.com/apple-aiml-research/ml-depth-pro-2)
+（画素ごとのカメラからの距離をメートルで推定する）を補助に使えます．既定はオフで，上部バーの「深度（研究用）」でオンにします．
+
+```bash
+uv sync --extra multi --extra depth
+```
+
+- **人物ごとの切り出し**：Holistic に渡す切り出しのうち，他の人の枠に入る部分で，手前で重なっている別の人と，その人より奥（後ろの人）の
+  画素を黒く塗りつぶします．人どうしが重なったときに別の人の顔や手を拾うのを減らします．
+  重なりの多い録画（300 フレーム）で，他の人の顔を拾った数が 43 → 0 になりました．見つかる手の数はほぼ変わりません
+  （背景全体を塗ると遠くの人の手が見つかりにくくなったため，塗るのは他の人の枠の中だけにしています）
+- **距離と肩幅**：両肩とその下の胸の範囲に平面を当てはめ，カメラからの距離（m）と肩幅（m）を求めます．
+  距離は人物タイルと全体映像の枠に表示し，`people.json` の各人物に `"distance_m"` / `"shoulder_m"` として保存します
+- 胸の平面から体の向きも求められますが，ワールド座標の向きより揺れが大きかった（7〜8 m 先の 5 人で 4〜6 倍，1.1 m の近距離でも約 4 倍）
+  ため，正規化には使っていません
+- **速度**：最も小さいモデル（S，重み約 190 MB を初回にダウンロード）を 640 px 幅で使い，M5 の Mac で 1 枚 60〜250 ms でした．
+  カメラ映像では別のスレッドで，人どうしの切り出しが重なっているときは 0.5 秒ごと，それ以外は 3 秒ごとに推定し，1 秒より古い結果は使いません．
+  動画の処理（「動画を処理…」，`motionlandmarker import --multi --depth`）では毎フレーム推定します
+- Apple の GPU（MPS）は YOLO と深度推定を同時に使えないため，深度推定をオンにしたあとは交互に使います．
+  手元の測定（録画した映像を流したもの）では，重なりのない 5 人の映像で 12.0 → 11.9 fps，重なりのある映像で 7.8 → 7.5 fps でした．
+  深度推定をオフにしているときは何もしません
+- 実際のカメラでの動作は未確認です（録画した映像でだけ確かめています）
+
+**ライセンス**：Depth Pro 2 のコードは Apple のサンプルコードのライセンスです．学習済みの重みは
+Apple Machine Learning Research Model License で，**非営利の研究目的に限って**使えます（商用の製品・サービスでは使えません）．
+重みはこのリポジトリにも配布物にも含めず，使う人の環境で初回にダウンロードされます．
+"Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement."
+
 ## GPU の利用
 
 | | Holistic（MediaPipe） | YOLO（PyTorch，複数人モード） |
@@ -128,6 +158,7 @@ Windows と Linux（x86_64）では CUDA 版の PyTorch（数 GB）が入りま�
 | `motionlandmarker/metrics.py` | グラフ用の指標（頭・体の向き，手首，前腕，手の向き・開き）とモード・グラフの定義 |
 | `motionlandmarker/renderer.py` | ランドマークの描画（色，前腕の規則，複数人の半透明，人物ごとのタイル，重ね合わせ） |
 | `motionlandmarker/normalize.py` | 複数人の姿勢の正規化（原点・向き・肩幅）と骨の長さの合わせ込み．手順はファイル冒頭 |
+| `motionlandmarker/depth.py` | 深度推定（Depth Pro 2．任意・研究用）．推定のスレッド，切り出しの塗りつぶし，胸の平面からの距離と肩幅 |
 | `motionlandmarker/recorder.py` | CSV / JSON / 動画3種の書き出し |
 | `motionlandmarker/timeline.py` | 再生時に波形を出すための metrics CSV の読み込み（無ければ pose / face / hand から計算） |
 | `motionlandmarker/pipeline.py` | 検出 → 指標 → 描画 → 録画の流れ |
