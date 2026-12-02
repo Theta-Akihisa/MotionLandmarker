@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QRect, QRectF, Signal
 from PySide6.QtGui import QImage, QPainter, QColor, QFont, QPen
 from PySide6.QtWidgets import QWidget
 
-from ..renderer import Palette, Tile
+from ..renderer import Palette, Tile, Overlay
 
 TILE_GAP = 4
 
@@ -38,7 +38,9 @@ class VideoView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._image: QImage | None = None
-        self._tiles: list[tuple[int, tuple[float, float, float, float], QImage]] = []   # (人物番号, bbox, 画像)
+        self._tiles: list[tuple[int, tuple[float, float, float, float], QImage | None]] = []   # (人物番号, bbox, 画像)
+        # 複数人（重複）：重ね合わせの画像，基準の人の番号，人物ごとのずれの説明
+        self._overlay: tuple[QImage, int, list[tuple[int, str]]] | None = None
         self.mirror = False
         self.message: str | None = None
         self.badge_tl: str | None = None
@@ -51,15 +53,20 @@ class VideoView(QWidget):
         """全体映像だけを表示する（タイルは消す）."""
         self.set_tiles(bgr, [])
 
-    def set_tiles(self, bgr: np.ndarray | None, tiles: list[Tile]):
-        """全体映像（BGR）と人物ごとの Box を表示する．tiles が空なら全体映像のみ（従来の表示）."""
+    def set_tiles(self, bgr: np.ndarray | None, tiles: list[Tile], overlay: Overlay | None = None):
+        """全体映像（BGR）と人物ごとの Box を表示する．tiles が空なら全体映像のみ（従来の表示）．
+        overlay（複数人（重複））を渡すと，全体映像（各人の枠つき）と重ね合わせの 2 マスにする."""
         self._image = None if bgr is None else _bgr_to_qimage(bgr)
-        self._tiles = [(t.slot, t.bbox, _bgr_to_qimage(t.image)) for t in tiles] if bgr is not None else []
+        self._tiles = ([(t.slot, t.bbox, None if t.image is None else _bgr_to_qimage(t.image)) for t in tiles]
+                       if bgr is not None else [])
+        self._overlay = (None if overlay is None or bgr is None
+                         else (_bgr_to_qimage(overlay.image), overlay.reference, overlay.notes))
         self.update()
 
     def set_qimage(self, img: QImage | None):
         self._image = img
         self._tiles = []
+        self._overlay = None
         self.update()
 
     @property
@@ -71,7 +78,9 @@ class VideoView(QWidget):
 
     @property
     def tile_count(self) -> int:
-        return 0 if self._image is None else 1 + len(self.tile_slots)
+        if self._image is None:
+            return 0
+        return 2 if self._overlay is not None else 1 + len(self.tile_slots)
 
     def _cell_size(self, count: int) -> tuple[int, int, int, int, list[tuple[int, int]]]:
         rows, cols, cells = tile_grid(count)
@@ -127,6 +136,9 @@ class VideoView(QWidget):
             box = QRectF(full.x() + bx * full.width(), full.y() + by * full.height(), bw * full.width(), bh * full.height())
             p.setPen(QPen(col, 2)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRect(box)
             self._draw_label(p, str(slot), col, box.x(), box.y())
+        if self._overlay is not None:
+            self._paint_overlay(p, rects[1])
+            return
         # 人物タイルの枠はマス目そのもの（大きさ固定）．人物の Box の縦横比が変わっても枠は動かず，中の映像だけが枠内で拡大縮小する
         images = {slot: img for slot, _, img in self._tiles}
         for slot, area in zip(self.tile_slots, rects[1:]):
@@ -142,12 +154,27 @@ class VideoView(QWidget):
             p.setPen(QPen(col, 2)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRect(area.adjusted(1, 1, -1, -1))
             self._draw_label(p, f"{slot}人目", col, area.x() + 4, area.y() + 4)
 
+    def _paint_overlay(self, p: QPainter, area: QRect):
+        """複数人（重複）の重ね合わせのマス．見出しとずれの説明は鏡映表示でも反転しないよう，画像の上に後から描く."""
+        img, ref, notes = self._overlay
+        p.fillRect(area, QColor(0, 0, 0, 90))
+        self._draw_fit(p, img, area)
+        col = _qcolor(Palette.for_slot(ref))
+        p.setPen(QPen(QColor(200, 200, 200), 2)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRect(area.adjusted(1, 1, -1, -1))
+        self._draw_label(p, f"重ね合わせ（基準: {ref}人目）", col, area.x() + 4, area.y() + 4)
+        p.setFont(QFont())
+        lh = p.fontMetrics().height() + 6
+        y = area.bottom() - 6 - lh * len(notes)
+        for slot, text in notes:
+            self._draw_label(p, f"{slot}人目  {text}", _qcolor(Palette.for_slot(slot)), area.x() + 6, y)
+            y += lh
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(int(Palette.sketch_bg[0] * 255), int(Palette.sketch_bg[1] * 255), int(Palette.sketch_bg[2] * 255)))
         if self._image is not None and self.message is None:
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            if self._tiles:
+            if self._tiles or self._overlay is not None:
                 self._paint_tiles(p)
             else:
                 self._draw_fit(p, self._image, self.rect())

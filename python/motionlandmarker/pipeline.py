@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .detectors import Detector, MODE_SINGLE
+from .detectors import Detector, MODE_SINGLE, MODE_OVERLAY
 from .landmarks import Frame
 from .recorder import Recorder
 from . import metrics as M
@@ -26,6 +26,7 @@ class Processed:
     metrics: dict[str, float]                    # 中央の人物（1 人モードでは検出した 1 人）の指標
     recorded: int                                # 録画済みフレーム数
     tiles: list[renderer.Tile] = field(default_factory=list)            # 複数人モードの人物ごとの Box（番号順）
+    overlay: renderer.Overlay | None = None                              # 複数人（重複）の重ね合わせ
     slot_metrics: dict[int, dict[str, float]] = field(default_factory=dict)   # 人物番号 -> 指標（複数人モード）
 
 
@@ -34,6 +35,8 @@ class Pipeline:
 
     def __init__(self, mode: int = MODE_SINGLE):
         self.detector = Detector(mode)
+        self.mode = mode
+        self.reference_slot = 1                       # 重ね合わせの基準の人（GUI のグラフの人物セレクタ）
         self.lock = threading.Lock()
         self.recorder: Recorder | None = None
         self.previous: Frame | None = None
@@ -47,6 +50,7 @@ class Pipeline:
     def set_mode(self, mode: int):
         with self.lock:
             self.detector.set_mode(mode)
+            self.mode = mode
             self.previous = None
             self.previous_by_slot = {}
 
@@ -77,11 +81,12 @@ class Pipeline:
             self.frame_size = (w, h)
             metrics = M.compute(frame, self.previous)
             self.previous = frame
-            # 人物番号ごとの指標（速度は同じ番号の前フレームとの差．前フレームにいなければ出ない）
+            # 人物番号ごとの指標（速度は同じ番号の前フレームとの差．前フレームにいなければ出ない）．
+            # 人どうしで比べられるよう，位置と向きの指標は正規化した座標から出す
             slot_metrics, by_slot = {}, {}
             for p in frame.numbered_people():
                 f = Frame(timestamp_ms=timestamp_ms, person=p)
-                slot_metrics[p.slot] = M.compute(f, self.previous_by_slot.get(p.slot))
+                slot_metrics[p.slot] = M.compute(f, self.previous_by_slot.get(p.slot), aspect=w / h)
                 by_slot[p.slot] = f
             self.previous_by_slot = by_slot
             style = self.live_style
@@ -93,16 +98,22 @@ class Pipeline:
                 image = renderer.compose(frame, None, (w, h), self.draw_options)
             else:
                 image = renderer.compose(frame, bgr, (w, h), self.draw_options)
-            tiles = []
+            tiles, overlay = [], None
             if style != "hidden":
                 people = frame.numbered_people()
-                count = 1 + max((q.slot for q in people), default=0)
-                aspect = self.tile_aspects.get(count, renderer.TILE_ASPECT)
-                tiles = renderer.person_tiles(people, bgr, (w, h), style, self.draw_options, aspect)
+                if self.mode == MODE_OVERLAY:
+                    # 全体映像の枠だけを出す（Box の画像は使わない）．重ね合わせはマス 2 つ（全体映像＋重ね合わせ）
+                    tiles = [renderer.Tile(q.slot, q.bbox, None) for q in people if q.bbox is not None]
+                    aspect = self.tile_aspects.get(2, renderer.TILE_ASPECT)
+                    overlay = renderer.overlay_view(people, w / h, self.reference_slot, aspect, self.draw_options)
+                else:
+                    count = 1 + max((q.slot for q in people), default=0)
+                    aspect = self.tile_aspects.get(count, renderer.TILE_ASPECT)
+                    tiles = renderer.person_tiles(people, bgr, (w, h), style, self.draw_options, aspect)
             if self.recorder is not None:
                 self.recorder.append(frame, bgr, metrics)
             recorded = self.recorder.frame_count if self.recorder else 0
-        return Processed(image, frame, metrics, recorded, tiles, slot_metrics)
+        return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay)
 
     def start_recording(self, output_root: Path, stem: str, multi_person: bool = False):
         with self.lock:

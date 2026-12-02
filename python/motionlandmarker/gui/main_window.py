@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 
 from .. import metrics as M
 from .. import renderer
-from ..detectors import MODE_SINGLE, MODE_MULTI, MAX_PEOPLE
+from ..detectors import MODE_SINGLE, MODE_MULTI, MODE_OVERLAY, MODE_LABELS, MAX_PEOPLE, is_multi
 from ..renderer import DrawOptions
 from ..timeline import PeopleTrack, Timeline, recording_parts, variant_path
 from .app_icon import app_icon, set_windows_app_id
@@ -257,9 +257,9 @@ class MainWindow(QMainWindow):
         self._refresh_cameras()
         self._refresh_last_recording()
         QMetaObject.invokeMethod(w, "warm_up", Qt.ConnectionType.QueuedConnection)
-        if self.person_mode == MODE_MULTI:
+        if is_multi(self.person_mode):
             self.switching_mode = True
-            self._set_mode.emit(MODE_MULTI)
+            self._set_mode.emit(self.person_mode)
 
         self.chart_timer = QTimer(self)
         self.chart_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -302,10 +302,12 @@ class MainWindow(QMainWindow):
         self.mirror_check.toggled.connect(self._on_mirror_toggled)
         self.status_label = QLabel("モデルを読み込み中…")
         self.person_combo = QComboBox()
-        self.person_combo.addItem("1人", MODE_SINGLE); self.person_combo.addItem("複数人", MODE_MULTI)
-        self.person_combo.setCurrentIndex(0 if self.person_mode == MODE_SINGLE else 1)
+        for mode in (MODE_SINGLE, MODE_MULTI, MODE_OVERLAY):
+            self.person_combo.addItem(MODE_LABELS[mode], mode)
+        self.person_combo.setCurrentIndex(max(0, self.person_combo.findData(self.person_mode)))
         self.person_combo.currentIndexChanged.connect(self._on_person_mode_changed)
-        self.person_combo.setToolTip("1人: Holistic / 複数人: YOLO で人物を検出し人物ごとに Holistic（uv sync --extra multi が必要）")
+        self.person_combo.setToolTip("1人: Holistic / 複数人: YOLO で人物を検出し人物ごとに Holistic（uv sync --extra multi が必要）．\n"
+                                     "分割: 人物ごとのタイル / 重複: 正規化した全員の骨格を重ね，基準の人（グラフの人物）とのずれを示す")
         self.camera_combo = QComboBox()
         self.camera_combo.currentIndexChanged.connect(self._on_camera_selected)
         person_box = QVBoxLayout(); person_box.setSpacing(4)
@@ -401,7 +403,8 @@ class MainWindow(QMainWindow):
         self.slot_combo = QComboBox()
         for slot in range(1, MAX_PEOPLE + 1):
             self.slot_combo.addItem(f"{slot}人目", slot)
-        self.slot_combo.setToolTip("複数人モード：波形に出す人物（映像の枠の番号）．その人がいないフレームは欠損として扱う")
+        self.slot_combo.setToolTip("複数人モード：波形に出す人物（映像の枠の番号）．その人がいないフレームは欠損として扱う．\n"
+                                   "複数人（重複）では重ね合わせの基準の人も兼ねる")
         self.slot_combo.currentIndexChanged.connect(self._on_slot_changed)
         self.zoom_label = QLabel(""); self.zoom_label.setStyleSheet("color: gray")
         self.btn_zoom_all = QPushButton("全体"); self.btn_zoom_all.clicked.connect(self._zoom_all); self.btn_zoom_all.setVisible(False)
@@ -582,20 +585,23 @@ class MainWindow(QMainWindow):
         self.history_dirty = True
         self._update_slot_selector()
         self._update_status()
+        # 再生中は表示（分割 / 重複）だけを切り替える．一時停止中も今のフレームを描き直す
+        if self.playback.url is not None and not self.playback.playing:
+            self.playback.seek(self.playback.index)
 
     def _on_result(self, res):
         """res は pipeline.Processed（ライブと動画の処理中）."""
         self.frame_seen = True
         self.history_dirty = True
         if self.playback.url is None:
-            self.video.set_tiles(res.image, res.tiles)
+            self.video.set_tiles(res.image, res.tiles, res.overlay)
             if self.live_style == "hidden":
                 self.video.message = "映像は非表示（推論と波形は動作中）"
             elif self.video.message and self.video.message.startswith("映像は非表示"):
                 self.video.message = None
         t = time.monotonic() - self.t0
         self.history.push(res.metrics, t)
-        if self.person_mode == MODE_MULTI:
+        if is_multi(self.person_mode):
             for slot, h in self.slot_histories.items():
                 h.push(res.slot_metrics.get(slot, {}), t)
         now = time.monotonic()
@@ -666,8 +672,12 @@ class MainWindow(QMainWindow):
             self.playback.seek(self.playback.index)
 
     def _on_slot_changed(self, idx: int):
+        # グラフの人物は重ね合わせの基準の人も兼ねる
+        self.wt.worker.pipeline.reference_slot = self.slot_combo.currentData()
         if self.playback.url is not None:
             self._load_playback_timeline()
+            if not self.playback.playing:
+                self.playback.seek(self.playback.index)
         else:
             self.history_dirty = True
 
@@ -676,12 +686,14 @@ class MainWindow(QMainWindow):
         if self.playback.url is not None:
             on = self.playback.people is not None
         else:
-            on = self.person_mode == MODE_MULTI
+            on = is_multi(self.person_mode)
         self.slot_label.setVisible(on)
         self.slot_combo.setVisible(on)
+        # 人物ごとの波形は正規化した指標（肩幅単位）なので，縦軸の範囲と見出しを切り替える
+        self.graph_panel.set_normalized(on)
 
     def _live_history(self) -> M.History:
-        if self.person_mode == MODE_MULTI:
+        if is_multi(self.person_mode):
             return self.slot_histories[self.slot_combo.currentData()]
         return self.history
 
@@ -733,7 +745,7 @@ class MainWindow(QMainWindow):
             # mp4 は固定フレームレートでしか書けないため，実測の推論レートを使う（正確な時刻は CSV の timestamp_ms）
             fps = len(self.inference_times) / 2.0
             self.wt.worker.pipeline.fps_hint = max(5.0, min(60.0, fps)) if fps > 0 else 30.0
-            self.wt.worker.pipeline.start_recording(self.output_root, stem, self.person_mode == MODE_MULTI)
+            self.wt.worker.pipeline.start_recording(self.output_root, stem, is_multi(self.person_mode))
         except Exception as e:
             self.msg_label.setText(f"録画を開始できません: {e}")
             return
@@ -809,7 +821,7 @@ class MainWindow(QMainWindow):
 
     def _on_playback_frame(self, bgr):
         pb = self.playback
-        tiles = []
+        tiles, overlay = [], None
         if bgr is not None and pb.people is not None:
             # overlay は生映像から切り出して描き直す（生映像が無い録画では overlay 映像をそのまま切り出す）
             style, bg = pb.variant, bgr
@@ -819,10 +831,16 @@ class MainWindow(QMainWindow):
                 else:
                     style = "raw"
             people = pb.people.people_at(pb.index)
-            count = 1 + max((q.slot for q in people), default=0)
-            aspect = self.video.tile_aspects().get(count, renderer.TILE_ASPECT)
-            tiles = renderer.person_tiles(people, bg, (bg.shape[1], bg.shape[0]), style, aspect=aspect)
-        self.video.set_tiles(bgr, tiles)
+            if self.person_mode == MODE_OVERLAY:
+                # 複数人（重複）：全体映像の枠と，正規化した全員の骨格の重ね合わせ（基準はグラフの人物）
+                tiles = [renderer.Tile(q.slot, q.bbox, None) for q in people if q.bbox is not None]
+                overlay = renderer.overlay_view(people, pb.people.aspect, self.slot_combo.currentData(),
+                                                self.video.tile_aspects().get(2, renderer.TILE_ASPECT), self.draw_options)
+            else:
+                count = 1 + max((q.slot for q in people), default=0)
+                aspect = self.video.tile_aspects().get(count, renderer.TILE_ASPECT)
+                tiles = renderer.person_tiles(people, bg, (bg.shape[1], bg.shape[0]), style, aspect=aspect)
+        self.video.set_tiles(bgr, tiles, overlay)
         self.video.message = "映像は非表示（波形のみ再生中）" if bgr is None and self.playback.variant == "hidden" else None
 
     def _on_playback_tick(self):
@@ -910,7 +928,7 @@ class MainWindow(QMainWindow):
         self.btn_import.clicked.disconnect()
         self.btn_import.clicked.connect(self._cancel_import)
         self._refresh_buttons()
-        self._run_import.emit(path, str(self.output_root), self.person_mode == MODE_MULTI)
+        self._run_import.emit(path, str(self.output_root), is_multi(self.person_mode))
 
     def _cancel_import(self):
         self.wt.worker.cancel_import.set()

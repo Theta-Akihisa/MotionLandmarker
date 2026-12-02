@@ -46,7 +46,7 @@ uv run motionlandmarker import <動画> [出力先]
 
 | 場所 | 内容 |
 |------|------|
-| 上部バー | 表示（生映像 / skeleton / overlay / 非表示），顔 / 体 / 左手 / 右手のチェックボックス，ミラー（表示だけ左右反転），推論の fps，人数（1人 / 複数人），カメラ選択 |
+| 上部バー | 人数（1人 / 複数人（分割）/ 複数人（重複）），表示（生映像 / skeleton / overlay / 非表示），顔 / 体 / 左手 / 右手のチェックボックス，ミラー（表示だけ左右反転），中央に Record / Play，右端に 選んで再生 / 動画を処理 / Reveal / 保存先 |
 | 映像 | カメラ映像＋ランドマーク．下の境目を上下にドラッグして高さを変えられる |
 | 再生バー（再生中のみ） | 1 フレーム戻る / 再生・一時停止（スペース）/ 1 フレーム進む，現在時刻と長さ，シークバー |
 | ボタン列 | Record（Ctrl+R / ⌘R）/ Play（最新の録画を再生，もう一度押すと Live に戻る）/ 選んで再生… / Reveal（保存先を開く）/ 動画を処理… / 保存先… |
@@ -88,7 +88,9 @@ uv sync --extra multi
 
 YOLO の重み（yolo11n.pt，約 5 MB）は初回に自動でダウンロードされます．
 Windows と Linux（x86_64）では CUDA 版の PyTorch（数 GB）が入ります（[GPU の利用](#gpu-の利用)）．
-既知の制約（人同士の重なり，中央の人の入れ替わりなど）は上位フォルダの README と同じです．
+画面は「複数人（分割）」（全体映像＋人物ごとのタイル）と「複数人（重複）」（全体映像＋正規化した全員の骨格の重ね合わせ）を
+切り替えられます．人物ごとのグラフの指標は正規化した座標（両肩の中点が原点，肩幅 = 1）から計算します．
+正規化の手順と参考文献，既知の制約（人同士の重なり，中央の人の入れ替わりなど）は上位フォルダの README を見てください．
 
 ## GPU の利用
 
@@ -124,7 +126,8 @@ Windows と Linux（x86_64）では CUDA 版の PyTorch（数 GB）が入りま�
 |------|------|
 | `motionlandmarker/detectors.py` | MediaPipe（1人）/ YOLO＋Holistic（複数人）の検出．入力サイズ変更時の作り直し |
 | `motionlandmarker/metrics.py` | グラフ用の指標（頭・体の向き，手首，前腕，手の向き・開き）とモード・グラフの定義 |
-| `motionlandmarker/renderer.py` | ランドマークの描画（色，前腕の規則，複数人の半透明） |
+| `motionlandmarker/renderer.py` | ランドマークの描画（色，前腕の規則，複数人の半透明，人物ごとのタイル，重ね合わせ） |
+| `motionlandmarker/normalize.py` | 複数人の姿勢の正規化（原点・向き・肩幅）と骨の長さの合わせ込み．手順はファイル冒頭 |
 | `motionlandmarker/recorder.py` | CSV / JSON / 動画3種の書き出し |
 | `motionlandmarker/timeline.py` | 再生時に波形を出すための metrics CSV の読み込み（無ければ pose / face / hand から計算） |
 | `motionlandmarker/pipeline.py` | 検出 → 指標 → 描画 → 録画の流れ |

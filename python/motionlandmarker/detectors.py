@@ -27,7 +27,14 @@ MODELS = {
 MAX_PEOPLE = 5
 
 MODE_SINGLE = 1
-MODE_MULTI = 2
+MODE_MULTI = 2          # 複数人（分割）：全体映像＋人物ごとのタイル
+MODE_OVERLAY = 3        # 複数人（重複）：全体映像＋正規化した全員の骨格の重ね合わせ
+MODE_LABELS = {MODE_SINGLE: "1人", MODE_MULTI: "複数人（分割）", MODE_OVERLAY: "複数人（重複）"}
+
+
+def is_multi(mode: int) -> bool:
+    """複数人の検出（YOLO ＋人物ごとの Holistic）を使うモードか（分割と重複は表示が違うだけで検出は同じ）."""
+    return mode in (MODE_MULTI, MODE_OVERLAY)
 
 
 def models_dir() -> Path:
@@ -259,8 +266,9 @@ class MultiDetector:
         h, w = rgb.shape[:2]
         # 検出数は信頼度の高い順に最大 MAX_PEOPLE 人まで
         res = self.yolo.track(rgb[:, :, ::-1], persist=True, classes=[0], conf=self.MIN_CONF,
-                              device=self.device, half=self.device == "cuda", verbose=False, imgsz=640,
-                              max_det=MAX_PEOPLE)[0]
+                              device=self.device, verbose=False, imgsz=640, max_det=MAX_PEOPLE,
+                              # 半精度は CUDA のときだけ指定する（それ以外で渡すと非推奨の警告が出る）
+                              **({"half": True} if self.device == "cuda" else {}))[0]
         people: list[tuple[float, Person, int]] = []
         if res.boxes is not None and len(res.boxes) > 0:
             boxes = res.boxes.xyxy.cpu().numpy()
@@ -330,7 +338,7 @@ class Detector:
 
     def _ensure(self):
         if self._impl is None:
-            self._impl = MultiDetector() if self.mode == MODE_MULTI else SingleDetector()
+            self._impl = MultiDetector() if is_multi(self.mode) else SingleDetector()
 
     @property
     def accel(self) -> str:
@@ -338,9 +346,10 @@ class Detector:
         return self._impl.accel if self._impl is not None else ""
 
     def set_mode(self, mode: int):
-        if mode != self.mode:
+        # 分割 ↔ 重複 は検出が同じなので作り直さない（人物番号も保つ）
+        if is_multi(mode) != is_multi(self.mode):
             self.close()
-            self.mode = mode
+        self.mode = mode
 
     def detect(self, rgb: np.ndarray, ts: int) -> Frame:
         if self._last_shape is not None and rgb.shape[:2] != self._last_shape:

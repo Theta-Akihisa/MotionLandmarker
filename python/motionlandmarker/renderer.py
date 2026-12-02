@@ -8,6 +8,7 @@ import numpy as np
 
 from .landmarks import (Frame, Person, HAND_CONNECTIONS, POSE_CONNECTIONS, POSE_HIDDEN,
                         POSE_ELBOW, FACE_OVAL)
+from . import normalize as N
 
 
 def _bgr(r: float, g: float, b: float) -> tuple[int, int, int]:
@@ -131,10 +132,11 @@ TILE_ASPECT = 0.75       # タイルの縦横比（幅 / 高さ）の既定値�
 
 @dataclass
 class Tile:
-    """人物ごとの Box．image は人物の枠で切り出した BGR 画像（その人の骨格を表示モードで描いたもの）."""
+    """人物ごとの Box．image は人物の枠で切り出した BGR 画像（その人の骨格を表示モードで描いたもの）．
+    複数人（重複）では全体映像の枠を描くためだけに使い，image は None."""
     slot: int
     bbox: tuple[float, float, float, float]     # 元画像に対する正規化 x, y, w, h（全体映像の枠の描画用）
-    image: np.ndarray
+    image: np.ndarray | None
 
 
 def crop_rect(bbox: tuple[float, float, float, float], size: tuple[int, int],
@@ -214,3 +216,106 @@ def person_tiles(people: list[Person], background: np.ndarray | None, size: tupl
             draw_person(img, _person_in_rect(p, rect, size), options)
         tiles.append(Tile(p.slot, p.bbox, img))
     return tiles
+
+
+# ---------------------------------------------------------------- 複数人（重複）の重ね合わせ
+
+OVERLAY_HEIGHT = 480        # 重ね合わせ画像の高さ（固定．幅は表示のマスの縦横比から）
+OVERLAY_RING = 0.15         # 基準の人からこれ以上（肩幅単位）離れた点に輪を付ける
+OVERLAY_NOTE_DEG = 15.0     # 骨の向きの差がこれ以上の部位を文字で出す
+OVERLAY_ALPHA = 0.7         # 基準以外の人の不透明度
+
+
+@dataclass
+class Overlay:
+    """複数人（重複）の表示．image は正規化した全員の骨格を重ねた BGR 画像．
+    notes は人物ごとの（人物番号，ずれの説明）．文字は鏡映表示で反転しないよう画面側で描く."""
+    image: np.ndarray
+    reference: int
+    notes: list[tuple[int, str]]
+
+
+def _draw_norm(img: np.ndarray, n: N.NormPerson, color, thick: float, options: DrawOptions,
+               to_px) -> None:
+    """正規化した 1 人分を 1 色で描く（to_px は肩幅単位の座標 → 画素）."""
+    L = cv2.LINE_AA
+    col = _bgr(*color)
+    t = max(1, int(round(thick)))
+
+    def line(a, b):
+        cv2.line(img, to_px(a), to_px(b), col, t, L)
+
+    if options.face and len(n.face):
+        pts = np.array([to_px(n.face[i]) for i in FACE_OVAL], np.int32)
+        cv2.polylines(img, [pts], True, col, max(1, t - 1), L)
+    if options.pose:
+        P = n.pose
+
+        def seen(i):
+            return P[i, 2] > 0.5
+
+        # 首（両肩の中点 → 両耳の中点），肩，上腕，前腕，体幹
+        if seen(N.L_EAR) and seen(N.R_EAR):
+            line(np.zeros(2), (P[N.L_EAR, :2] + P[N.R_EAR, :2]) / 2)
+        line(P[N.L_SHOULDER, :2], P[N.R_SHOULDER, :2])
+        for sh, el, wr in ((N.L_SHOULDER, N.L_ELBOW, N.L_WRIST), (N.R_SHOULDER, N.R_ELBOW, N.R_WRIST)):
+            if seen(el):
+                line(P[sh, :2], P[el, :2])
+                if seen(wr):
+                    line(P[el, :2], P[wr, :2])
+        for a, b in ((11, 23), (12, 24), (23, 24)):
+            if seen(a) and seen(b):
+                line(P[a, :2], P[b, :2])
+        for i in (N.L_SHOULDER, N.R_SHOULDER, N.L_ELBOW, N.R_ELBOW, N.L_WRIST, N.R_WRIST):
+            if seen(i):
+                cv2.circle(img, to_px(P[i, :2]), t + 2, col, -1, L)
+    for on, hand in ((options.left_hand, n.left_hand), (options.right_hand, n.right_hand)):
+        if on and len(hand):
+            for a, b in HAND_CONNECTIONS:
+                line(hand[a], hand[b])
+
+
+def overlay_view(people: list[Person], image_aspect: float, reference: int, canvas_aspect: float,
+                 options: DrawOptions = ALL) -> Overlay:
+    """人物番号のある人を正規化して 1 枚に重ねる（normalize.py）．
+
+    基準の人（reference．いなければ番号の最も小さい人）は不透明で太く描き，他の人は骨の長さを基準の人に合わせて
+    （retarget）半透明で重ねる．基準の人から離れた点には輪を付け，骨の向きの差が大きい部位を notes に入れる．
+    """
+    h = OVERLAY_HEIGHT
+    w = max(1, int(round(h * canvas_aspect)))
+    img = np.empty((h, w, 3), np.uint8)
+    img[:] = _bgr(*Palette.sketch_bg)
+    norms = {p.slot: n for p in people if p.slot > 0 and (n := N.normalize(p, image_aspect)) is not None}
+    if not norms:
+        return Overlay(img, reference, [])
+    ref_slot = reference if reference in norms else min(norms)
+    ref = norms[ref_slot]
+    # 両肩の中点を画面の上寄り中央に置く（腕を上げても下ろしても収まる大きさ）
+    unit = min(w / 5.0, h / 4.2)
+    ox, oy = w / 2, h * 0.42
+
+    def to_px(a) -> tuple[int, int]:
+        return (int(round(ox + a[0] * unit)), int(round(oy + a[1] * unit)))
+
+    scale = max(1.0, h / 480)
+    # 目安の線（肩の高さと体の中心）
+    grid = _bgr(0.25, 0.27, 0.3)
+    cv2.line(img, (0, int(oy)), (w, int(oy)), grid, 1, cv2.LINE_AA)
+    cv2.line(img, (int(ox), 0), (int(ox), h), grid, 1, cv2.LINE_AA)
+    notes: list[tuple[int, str]] = []
+    others = {s: N.retarget(n, ref) for s, n in sorted(norms.items()) if s != ref_slot}
+    if others:
+        layer = img.copy()
+        for s, n in others.items():
+            _draw_norm(layer, n, Palette.for_slot(s), 2.5 * scale, options, to_px)
+        cv2.addWeighted(layer, OVERLAY_ALPHA, img, 1 - OVERLAY_ALPHA, 0, img)
+    _draw_norm(img, ref, Palette.for_slot(ref_slot), 4 * scale, options, to_px)
+    for s, n in others.items():
+        col = _bgr(*Palette.for_slot(s))
+        for _, p, d in N.joint_offsets(n, ref):
+            if d >= OVERLAY_RING:
+                cv2.circle(img, to_px(p), int(round(9 * scale)), col, max(1, int(round(2 * scale))), cv2.LINE_AA)
+        diffs = sorted((d for d in N.bone_angle_diffs(n, ref) if d[1] >= OVERLAY_NOTE_DEG), key=lambda d: -d[1])
+        notes.append((s, "  ".join(f"{name} {deg:.0f}°" for name, deg in diffs[:3]) if diffs else "大きなずれなし"))
+    return Overlay(img, ref_slot, notes)
