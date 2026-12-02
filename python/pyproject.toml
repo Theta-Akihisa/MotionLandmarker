@@ -27,12 +27,17 @@ override-dependencies = [
 # 複数人モード（YOLO）．Ultralytics は AGPL-3.0，PyTorch 込みで約 1 GB（CUDA 版は数 GB）．
 # torch / torchvision は下の sources で Windows と Linux（x86_64）に CUDA 版を入れるため直接指定する
 multi = ["ultralytics", "lap", "torch", "torchvision"]
+# 深度推定（Apple Depth Pro 2．複数人モードの切り出しと正規化の補助．既定はオフ）．
+# コードは Apple のサンプルコードのライセンス，学習済みの重み（初回に自動でダウンロード）は
+# Apple Machine Learning Research Model License で「非営利の研究目的に限る」．PyPI に無いので Git の版を固定する
+depth = ["depth_pro_2", "torch"]
 
 # Windows と Linux（x86_64）は PyTorch の CUDA 13.0 版を使う（PyPI の Windows 版は CPU 専用のため）．
 # macOS は PyPI の版（MPS 対応）のまま
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'win32' or (sys_platform == 'linux' and platform_machine == 'x86_64')" }]
 torchvision = [{ index = "pytorch-cu130", marker = "sys_platform == 'win32' or (sys_platform == 'linux' and platform_machine == 'x86_64')" }]
+depth_pro_2 = { git = "https://github.com/apple-aiml-research/ml-depth-pro-2", rev = "aa389cbb0b74341664ed663a0966c859905cd6c0" }
 
 [[tool.uv.index]]
 name = "pytorch-cu130"

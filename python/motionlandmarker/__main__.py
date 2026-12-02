@@ -17,6 +17,7 @@ def cmd_import(args) -> int:
     from .pipeline import Pipeline
     out = Path(args.output) if args.output else Path.cwd() / "results_data"
     pipe = Pipeline(MODE_MULTI if args.multi else MODE_SINGLE)
+    pipe.set_depth(args.depth)
     last = [0]
 
     def progress(done, total):
@@ -55,6 +56,11 @@ def cmd_doctor(args) -> int:
                                         else "NVIDIA ドライバを確認してください（CUDA 13.0 版の torch）") + "）")
     except Exception:
         print("ultralytics: not installed（複数人モードは使えません．uv sync --extra multi）")
+    from .depth import available as depth_available
+    if depth_available():
+        print("depth_pro_2: available（深度推定．重みは研究目的に限る．GUI の「深度（研究用）」で使う）")
+    else:
+        print("depth_pro_2: not installed（深度推定は使えません．uv sync --extra multi --extra depth）")
     from .detectors import models_dir, Holistic
     print("models dir:", models_dir())
     # Holistic を実際に作って 1 回推論し，使えた演算装置を表示する（GPU が失敗すれば CPU に切り替わる）
@@ -99,6 +105,8 @@ def main(argv=None) -> int:
     p_imp.add_argument("video")
     p_imp.add_argument("output", nargs="?")
     p_imp.add_argument("--multi", action="store_true", help="複数人モード")
+    p_imp.add_argument("--depth", action="store_true",
+                       help="複数人モードで深度推定（Apple Depth Pro 2．研究目的に限る．uv sync --extra depth）を使う")
     sub.add_parser("doctor", help="環境を表示")
     sub.add_parser("gui", help="GUI を起動（既定）")
     args = parser.parse_args(argv)
