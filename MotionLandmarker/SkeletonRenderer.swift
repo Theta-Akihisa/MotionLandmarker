@@ -220,3 +220,148 @@ nonisolated enum SkeletonRenderer {
         CGPoint(x: lm.x * size.width, y: lm.y * size.height)
     }
 }
+
+// MARK: - 複数人（重複）の重ね合わせ（Python 版 renderer.overlay_view と同じ描き方）
+
+/// 複数人（重複）の表示。image は正規化した全員の骨格を重ねた画像。
+/// notes は人物ごとの（人物番号，ずれの説明）。文字は鏡映表示で反転しないよう画面側で描く
+nonisolated struct PersonOverlay: Sendable {
+    struct Note: Sendable, Identifiable {
+        let slot: Int
+        let text: String
+        var id: Int { slot }
+    }
+    let image: CGImage
+    /// 基準の人の番号（グラフで選んだ人。いなければ番号の最も小さい人）
+    let reference: Int
+    let notes: [Note]
+}
+
+nonisolated extension SkeletonRenderer {
+    /// 重ね合わせ画像の高さ（固定．幅は表示のマスの縦横比から）
+    static let overlayHeight = 480
+    /// 基準の人からこれ以上（肩幅単位）離れた点に輪を付ける
+    static let overlayRing = 0.15
+    /// 骨の向きの差がこれ以上（度）の部位を文字で出す
+    static let overlayNoteDegrees = 15.0
+    /// 基準以外の人の不透明度
+    static let overlayAlpha: CGFloat = 0.7
+
+    /// 人物番号のある人を正規化して（PoseNormalizer）1 枚に重ねる。
+    /// people は人物番号を持つ人（LandmarkFrame．slot 付き），imageAspect は元画像の幅 / 高さ
+    static func overlayView(people: [LandmarkFrame], imageAspect: Double, reference: Int,
+                            canvasAspect: CGFloat, options: DrawOptions = .all) -> PersonOverlay? {
+        var norms: [Int: NormPerson] = [:]
+        for p in people {
+            guard let slot = p.slot, slot > 0, let n = PoseNormalizer.normalize(p, aspect: imageAspect) else { continue }
+            norms[slot] = n
+        }
+        return overlayView(norms: norms, reference: reference, canvasAspect: canvasAspect, options: options)
+    }
+
+    /// 正規化済みの骨格（人物番号 → 骨格）を 1 枚に重ねる。
+    /// 基準の人（reference．いなければ番号の最も小さい人）は不透明で太く描き，他の人は骨の長さを基準の人に合わせて
+    /// （retarget）半透明で重ねる。基準の人から離れた点には輪を付け，骨の向きの差が大きい部位を notes に入れる
+    static func overlayView(norms: [Int: NormPerson], reference: Int, canvasAspect: CGFloat,
+                            options: DrawOptions = .all) -> PersonOverlay? {
+        let h = overlayHeight
+        let w = max(1, Int((CGFloat(h) * canvasAspect).rounded()))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                      | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        ctx.setFillColor(sketchBackground)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        guard let refSlot = norms[reference] != nil ? reference : norms.keys.min(), let ref = norms[refSlot] else {
+            return ctx.makeImage().map { PersonOverlay(image: $0, reference: reference, notes: []) }
+        }
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        // 両肩の中点を画面の上寄り中央に置く（腕を上げても下ろしても収まる大きさ）
+        let unit = min(CGFloat(w) / 5, CGFloat(h) / 4.2)
+        let ox = CGFloat(w) / 2, oy = CGFloat(h) * 0.42
+        let toPx: (SIMD2<Double>) -> CGPoint = { CGPoint(x: ox + CGFloat($0.x) * unit, y: oy + CGFloat($0.y) * unit) }
+        let scale = max(1, CGFloat(h) / 480)
+        // 目安の線（肩の高さと体の中心）
+        ctx.setStrokeColor(CGColor(red: 0.25, green: 0.27, blue: 0.3, alpha: 1))
+        ctx.setLineWidth(1)
+        ctx.move(to: CGPoint(x: 0, y: oy)); ctx.addLine(to: CGPoint(x: CGFloat(w), y: oy))
+        ctx.move(to: CGPoint(x: ox, y: 0)); ctx.addLine(to: CGPoint(x: ox, y: CGFloat(h)))
+        ctx.strokePath()
+
+        let others = norms.filter { $0.key != refSlot }.sorted { $0.key < $1.key }
+            .map { (slot: $0.key, person: PoseNormalizer.retarget($0.value, to: ref)) }
+        if !others.isEmpty {
+            ctx.saveGState()
+            ctx.setAlpha(overlayAlpha)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            for o in others {
+                drawNormalized(o.person, color: Palette.person(o.slot), thickness: 2.5 * scale, options: options, ctx: ctx, toPx: toPx)
+            }
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }
+        drawNormalized(ref, color: Palette.person(refSlot), thickness: 4 * scale, options: options, ctx: ctx, toPx: toPx)
+        var notes: [PersonOverlay.Note] = []
+        for o in others {
+            ctx.setStrokeColor(Palette.person(o.slot))
+            ctx.setLineWidth(max(1, (2 * scale).rounded()))
+            let r = (9 * scale).rounded()
+            for j in PoseNormalizer.jointOffsets(o.person, ref) where j.distance >= overlayRing {
+                let c = toPx(j.point)
+                ctx.strokeEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+            }
+            let diffs = PoseNormalizer.boneAngleDiffs(o.person, ref)
+                .filter { $0.degrees >= overlayNoteDegrees }
+                .sorted { $0.degrees > $1.degrees }
+            let text = diffs.isEmpty ? "大きなずれなし"
+                : diffs.prefix(3).map { "\($0.name) \(String(format: "%.0f", $0.degrees))°" }.joined(separator: "  ")
+            notes.append(PersonOverlay.Note(slot: o.slot, text: text))
+        }
+        return ctx.makeImage().map { PersonOverlay(image: $0, reference: refSlot, notes: notes) }
+    }
+
+    /// 正規化した 1 人分を 1 色で描く（toPx は肩幅単位の座標 → 画素．ctx は左上原点）
+    private static func drawNormalized(_ n: NormPerson, color: CGColor, thickness: CGFloat, options: DrawOptions,
+                                       ctx: CGContext, toPx: (SIMD2<Double>) -> CGPoint) {
+        let t = max(1, thickness.rounded(.toNearestOrEven))
+        ctx.setStrokeColor(color)
+        ctx.setFillColor(color)
+        func line(_ a: SIMD2<Double>, _ b: SIMD2<Double>) {
+            ctx.move(to: toPx(a)); ctx.addLine(to: toPx(b))
+        }
+        let oval = n.faceOval
+        if options.face, !oval.isEmpty {
+            ctx.setLineWidth(max(1, t - 1))
+            ctx.addLines(between: oval.map(toPx))
+            ctx.closePath()
+            ctx.strokePath()
+        }
+        ctx.setLineWidth(t)
+        if options.pose, n.pose.count == LandmarkFrame.poseCount {
+            let P = n.pose
+            typealias N = PoseNormalizer
+            // 首（両肩の中点 → 両耳の中点），肩，上腕，前腕，体幹
+            if n.seen(N.lEar), n.seen(N.rEar) { line(.zero, (P[N.lEar] + P[N.rEar]) / 2) }
+            line(P[N.lShoulder], P[N.rShoulder])
+            for (sh, el, wr) in [(N.lShoulder, N.lElbow, N.lWrist), (N.rShoulder, N.rElbow, N.rWrist)] where n.seen(el) {
+                line(P[sh], P[el])
+                if n.seen(wr) { line(P[el], P[wr]) }
+            }
+            for (a, b) in [(11, 23), (12, 24), (23, 24)] where n.seen(a) && n.seen(b) { line(P[a], P[b]) }
+            ctx.strokePath()
+            let r = t + 2
+            for i in [N.lShoulder, N.rShoulder, N.lElbow, N.rElbow, N.lWrist, N.rWrist] where n.seen(i) {
+                let c = toPx(P[i])
+                ctx.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+            }
+        }
+        for (on, hand) in [(options.leftHand, n.leftHand), (options.rightHand, n.rightHand)]
+        where on && hand.count == LandmarkFrame.handCount {
+            for (a, b) in LandmarkTopology.handConnections { line(hand[a], hand[b]) }
+            ctx.strokePath()
+        }
+    }
+}

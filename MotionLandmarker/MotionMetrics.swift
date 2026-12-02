@@ -29,10 +29,25 @@ nonisolated struct MetricChart: Identifiable, Sendable {
     let kinds: [MetricKind]
     var unit: String { kinds.first?.unit ?? "" }
     /// 重ねる系列の範囲をすべて含む範囲（縦軸は 1 枚につき 1 つ）
-    var yRange: ClosedRange<Float> {
-        guard let first = kinds.first?.yRange else { return 0...1 }
-        return kinds.dropFirst().reduce(first) { r, k in
-            min(r.lowerBound, k.yRange.lowerBound)...max(r.upperBound, k.yRange.upperBound)
+    var yRange: ClosedRange<Float> { yRange(normalized: false) }
+
+    /// 縦軸の範囲。normalized は複数人モードの正規化した指標（肩幅単位）を出すとき
+    func yRange(normalized: Bool) -> ClosedRange<Float> {
+        let ranges = kinds.map { normalized ? ($0.normalizedYRange ?? $0.yRange) : $0.yRange }
+        guard let first = ranges.first else { return 0...1 }
+        return ranges.dropFirst().reduce(first) { r, k in
+            min(r.lowerBound, k.lowerBound)...max(r.upperBound, k.upperBound)
+        }
+    }
+
+    /// 見出し。normalized のときは正規化した指標の単位（肩幅）を付けたもの（Python 版 NORM_TITLE と同じ）
+    func title(normalized: Bool) -> String {
+        guard normalized else { return title }
+        switch id {
+        case "wristX": return "手首 x [肩幅]"
+        case "wristY": return "手首 y [肩幅]"
+        case "wristSpeed", "armWristSpeed": return "手首 速度 [肩幅/s]"
+        default: return title
         }
     }
 
@@ -111,6 +126,16 @@ nonisolated enum MetricKind: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// 正規化した指標（複数人モード）の縦軸範囲。単位は肩幅（x は右向き，y は下向き．原点は両肩の中点）。
+    /// nil の指標は正規化しても範囲が変わらない（Python 版 NORM_Y_RANGE と同じ）
+    var normalizedYRange: ClosedRange<Float>? {
+        switch self {
+        case .leftWristX, .leftWristY, .rightWristX, .rightWristY: return -3...3
+        case .leftWristSpeed, .rightWristSpeed: return 0...10
+        default: return nil
+        }
+    }
+
     var unit: String {
         switch self {
         case .faceYaw, .facePitch, .faceRoll, .bodyYaw, .bodyRoll: return "deg"
@@ -124,7 +149,10 @@ nonisolated enum MetricKind: String, CaseIterable, Identifiable, Sendable {
 
 nonisolated enum MotionMetrics {
     /// 検出されなかった部位に依存する指標は含まれない。
-    static func compute(_ frame: LandmarkFrame, previous: LandmarkFrame?) -> [MetricKind: Double] {
+    /// aspect（画像の幅 / 高さ）を渡すと，位置と向きの指標（手首 x / y / 速度，前腕の角度，手の向き，手の開き）を
+    /// 正規化した座標から計算する（複数人モードの人物ごと．Python 版 metrics.compute と同じ）。
+    /// 頭と体の向きは正規化すると消えるので，常に元の座標から出す。
+    static func compute(_ frame: LandmarkFrame, previous: LandmarkFrame?, aspect: Double? = nil) -> [MetricKind: Double] {
         var v: [MetricKind: Double] = [:]
 
         if frame.face.count == LandmarkFrame.faceCount {
@@ -151,38 +179,60 @@ nonisolated enum MotionMetrics {
             v[.bodyRoll] = deg(atan2(ls.y - rs.y, ls.x - rs.x))
         }
 
-        let sides: [(hand: [Landmark], prev: [Landmark]?, elbow: Int,
+        // 位置の元になる点（x, y）。aspect を渡したとき（複数人モードの人物ごと）は正規化した座標
+        // （PoseNormalizer．両肩の中点が原点，肩幅 = 1，正面向き・肩が水平）から出し，人どうしで比べられるようにする
+        typealias P2 = SIMD2<Double>
+        let pose: [P2]?, poseVis: [Double]
+        let hands: (left: [P2]?, right: [P2]?), prevHands: (left: [P2]?, right: [P2]?)
+        if let aspect {
+            let n = PoseNormalizer.normalize(frame, aspect: aspect)
+            let pn = previous.flatMap { PoseNormalizer.normalize($0, aspect: aspect) }
+            pose = n?.pose
+            poseVis = n?.poseVisibility ?? []
+            func nonEmpty(_ a: [P2]?) -> [P2]? { (a?.isEmpty ?? true) ? nil : a }
+            hands = (nonEmpty(n?.leftHand), nonEmpty(n?.rightHand))
+            prevHands = (nonEmpty(pn?.leftHand), nonEmpty(pn?.rightHand))
+        } else {
+            func pts(_ a: [Landmark]?, _ count: Int) -> [P2]? {
+                guard let a, a.count == count else { return nil }
+                return a.map { P2($0.x, $0.y) }
+            }
+            pose = pts(frame.pose, LandmarkFrame.poseCount)
+            poseVis = frame.pose.map(\.visibility)
+            hands = (pts(frame.leftHand, LandmarkFrame.handCount), pts(frame.rightHand, LandmarkFrame.handCount))
+            prevHands = (pts(previous?.leftHand, LandmarkFrame.handCount), pts(previous?.rightHand, LandmarkFrame.handCount))
+        }
+
+        let sides: [(hand: [P2]?, prev: [P2]?, elbow: Int,
                      x: MetricKind, y: MetricKind, speed: MetricKind,
                      forearm: MetricKind, direction: MetricKind, openness: MetricKind)] = [
-            (frame.leftHand, previous?.leftHand, LandmarkTopology.poseElbow.left,
+            (hands.left, prevHands.left, LandmarkTopology.poseElbow.left,
              .leftWristX, .leftWristY, .leftWristSpeed, .leftForearmAngle, .leftHandDirection, .leftHandOpenness),
-            (frame.rightHand, previous?.rightHand, LandmarkTopology.poseElbow.right,
+            (hands.right, prevHands.right, LandmarkTopology.poseElbow.right,
              .rightWristX, .rightWristY, .rightWristSpeed, .rightForearmAngle, .rightHandDirection, .rightHandOpenness),
         ]
-        for s in sides where s.hand.count == LandmarkFrame.handCount {
-            let wrist = s.hand[0]
+        for s in sides {
+            guard let hand = s.hand else { continue }
+            let wrist = hand[0]
             v[s.x] = wrist.x
             v[s.y] = wrist.y
-            if let prev = s.prev, prev.count == LandmarkFrame.handCount,
-               let previous, frame.timestampMs > previous.timestampMs {
+            if let prev = s.prev, let previous, frame.timestampMs > previous.timestampMs {
                 let dt = Double(frame.timestampMs - previous.timestampMs) / 1000
                 v[s.speed] = hypot(wrist.x - prev[0].x, wrist.y - prev[0].y) / dt
             }
 
             // 前腕の角度：pose の肘 → hand の手首 の向き（画面上，右向き 0，上向き +90）
-            if frame.pose.count == LandmarkFrame.poseCount {
-                let elbow = frame.pose[s.elbow]
-                if elbow.visibility > 0.5 {
-                    v[s.forearm] = deg(atan2(-(wrist.y - elbow.y), wrist.x - elbow.x))
-                }
+            if let pose, s.elbow < poseVis.count, poseVis[s.elbow] > 0.5 {
+                let elbow = pose[s.elbow]
+                v[s.forearm] = deg(atan2(-(wrist.y - elbow.y), wrist.x - elbow.x))
             }
             // 手の向き：手首（0）→ 中指の付け根（9）の向き（右向き 0，上向き +90）
-            let mcp = s.hand[9]
+            let mcp = hand[9]
             v[s.direction] = deg(atan2(-(mcp.y - wrist.y), mcp.x - wrist.x))
             // 手の開き：各指先（4, 8, 12, 16, 20）から手首までの距離の平均を，手のひらの長さ（0→9）で割った値
             let palm = hypot(mcp.x - wrist.x, mcp.y - wrist.y)
             if palm > 1e-6 {
-                let tips = [4, 8, 12, 16, 20].map { hypot(s.hand[$0].x - wrist.x, s.hand[$0].y - wrist.y) }
+                let tips = [4, 8, 12, 16, 20].map { hypot(hand[$0].x - wrist.x, hand[$0].y - wrist.y) }
                 v[s.openness] = tips.reduce(0, +) / Double(tips.count) / palm
             }
         }

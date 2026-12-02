@@ -18,8 +18,11 @@ nonisolated struct MultiPersonOutput: Sendable {
     var boxes: [PersonBox] = []
     /// 人物番号 → 人物タイルの画像（枠で切り出した映像にその人の骨格を現在の表示モードで描いたもの）
     var tiles: [Int: CGImage] = [:]
-    /// 人物番号 → その人の指標（このフレームにいない人は含まない）
+    /// 人物番号 → その人の指標（このフレームにいない人は含まない）。
+    /// 人どうしで比べられるよう，位置と向きの指標は正規化した座標から出す（MotionMetrics.compute の aspect）
     var metrics: [Int: [MetricKind: Double]] = [:]
+    /// 複数人（重複）：正規化した全員の骨格の重ね合わせ（分割表示・非表示のときは nil）
+    var overlay: PersonOverlay?
 }
 
 nonisolated final class LandmarkPipeline: @unchecked Sendable {
@@ -47,8 +50,13 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private var lastWire = -1
     /// true のあいだカメラのフレームを捨てる（動画ファイルの処理中）
     private var cameraPaused = false
-    /// 人数モード（1: 1 人，2: 複数人）。複数人のときだけ人物番号・タイル・人物ごとの指標を作る
+    /// 人数モード（サイドカーのモード．1: 1 人，2: 複数人）。複数人のときだけ人物番号・タイル・人物ごとの指標を作る
     private var personMode = 1
+    /// 複数人の見せ方：false は分割（人物ごとのタイル），true は重複（正規化した骨格の重ね合わせ）。
+    /// 検出は同じなので，切り替えてもサイドカーや人物番号は変えない
+    private var overlayView = false
+    /// 重ね合わせの基準の人（グラフの人物セレクタで選んだ人）
+    private var referenceSlot = 1
     /// 追跡 ID → 人物番号（番号の決め方は PersonSlotAssigner 参照）
     private var slotAssigner = PersonSlotAssigner()
     private var personHold = PersonHold()
@@ -65,6 +73,9 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     func setDrawOptions(_ o: DrawOptions) { queue.async { self.drawOptions = o } }
     func setLiveStyle(_ st: LiveStyle) { queue.async { self.liveStyle = st } }
     func setTileAspects(_ a: [Int: CGFloat]) { queue.async { self.tileAspects = a } }
+    /// 複数人の見せ方（false: 分割，true: 重複）
+    func setOverlayView(_ on: Bool) { queue.async { self.overlayView = on } }
+    func setReferenceSlot(_ slot: Int) { queue.async { self.referenceSlot = slot } }
 
     var currentFrameSize: CGSize { queue.sync { frameSize } }
     var isRecording: Bool { queue.sync { recorder != nil } }
@@ -163,11 +174,20 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         var bySlot: [Int: LandmarkFrame] = [:]
         for p in people { if let s = p.slot, p.bbox != nil { bySlot[s] = p } }
         out.boxes = personHold.update(bySlot.map { ($0.key, $0.value.bbox!) }, timestampMs: frame.timestampMs)
+        // 人物ごとの指標（速度は同じ番号の前フレームとの差）。人どうしで比べられるよう，位置と向きは正規化した座標から
+        let imageAspect = size.height > 0 ? Double(size.width / size.height) : 16.0 / 9.0
         for (slot, p) in bySlot {
-            out.metrics[slot] = MotionMetrics.compute(p, previous: previousBySlot[slot])
+            out.metrics[slot] = MotionMetrics.compute(p, previous: previousBySlot[slot], aspect: imageAspect)
             previousBySlot[slot] = p
         }
         guard liveStyle != .hidden else { return out }
+        if overlayView {
+            // 複数人（重複）：全体映像の枠と，正規化した全員の骨格の重ね合わせ（マスは全体映像＋重ね合わせの 2 つ）
+            out.overlay = SkeletonRenderer.overlayView(
+                people: Array(bySlot.values), imageAspect: imageAspect, reference: referenceSlot,
+                canvasAspect: tileAspects[1] ?? PersonTiles.defaultAspect, options: drawOptions)
+            return out
+        }
         // 切り出しはこのフレームのタイル数での表示のマスと同じ縦横比にし，画像の大きさを一定にする
         let aspect = tileAspects[PersonTiles.personTileCount(out.boxes)] ?? PersonTiles.defaultAspect
         for box in out.boxes {
@@ -195,7 +215,7 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         }
     }
 
-    /// 人数モードを切り替える（1: 1 人，2: 複数人）。推論が空くのを待ってから送る。
+    /// 人数モード（サイドカーのモード）を切り替える（1: 1 人，2: 複数人）。推論が空くのを待ってから送る。
     /// 完了は client.onMode で通知される
     func setPersonMode(_ mode: Int) {
         DispatchQueue.global().async { [self] in

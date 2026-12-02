@@ -256,14 +256,16 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("人数").foregroundStyle(.secondary)
                         HStack(spacing: 6) {
+                            // 3 択はセグメントでは幅（130pt）に収まらないので，ポップアップにする（幅は固定）
                             Picker("人数", selection: $state.personMode) {
                                 ForEach(AppState.PersonMode.allCases) { m in Text(m.label).tag(m) }
                             }
-                            .pickerStyle(.segmented)
+                            .pickerStyle(.menu)
                             .labelsHidden()
-                            .frame(width: 130 * uiScale)
+                            .frame(width: 150 * uiScale)
                             .disabled(state.isRecording || state.isImporting || state.isSwitchingPersonMode)
-                            .help("1人: Holistic（1人専用）/ 複数人: 人物ごとに切り出して Holistic を適用し最大5人．映像は全体＋1人ずつのタイル，グラフは選んだ人．CSV は画面中央の人")
+                            .help("1人: Holistic（1人専用）/ 複数人: 人物ごとに切り出して Holistic を適用し最大5人．グラフは選んだ人（位置と向きは肩幅で正規化）．CSV は画面中央の人．\n"
+                                  + "分割: 映像は全体＋1人ずつのタイル / 重複: 全体＋正規化した全員の骨格の重ね合わせ（基準はグラフの人物）")
                             // 幅を変えないよう常に置いておき，切り替え中だけ見せる（バーの幅＝窓の最小幅が揺れないように）
                             ProgressView().controlSize(.small)
                                 .opacity(state.isSwitchingPersonMode ? 1 : 0)
@@ -373,9 +375,11 @@ struct ContentView: View {
                 } else if state.playbackURL == nil, state.liveStyle == .hidden {
                     Text("映像は非表示（推論と波形は動作中）").foregroundStyle(.secondary)
                 } else if let tiles = state.tileSource {
-                    // 複数人モード：全体映像＋人物ごとのタイル（ライブ・人物番号付きの録画の再生）
+                    // 複数人モード：全体映像＋人物ごとのタイル（分割）か重ね合わせ（重複）（ライブ・人物番号付きの録画の再生）
                     PeopleTileGrid(frame: tiles.frame, boxes: tiles.boxes, tiles: tiles.tiles,
-                                   mirror: state.playbackURL == nil && mirrorLive)
+                                   mirror: state.playbackURL == nil && mirrorLive,
+                                   overlayMode: state.personMode == .overlay, overlay: tiles.overlay,
+                                   reference: state.selectedPerson)
                 } else if state.playbackURL != nil {
                     // 録画の再生（カメラ映像と同じ領域に表示）
                     PlayerView(player: state.player)
@@ -554,7 +558,8 @@ struct ContentView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: CGFloat(state.personChoices.count) * 64 * uiScale)
-                    .help("グラフに出す人物（映像の枠・タイルの番号と同じ）．その人が写っていないフレームは欠損")
+                    .help("グラフに出す人物（映像の枠・タイルの番号と同じ）．その人が写っていないフレームは欠損．"
+                          + "複数人（重複）では重ね合わせの基準の人も兼ねる")
                 }
                 Text(state.metricMode == .upperBody
                      ? "頭・体の向きと手首の位置・速度"
@@ -580,7 +585,8 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("グラフ項目").font(.title2.weight(.semibold)).padding(.bottom, 4)
                         ForEach(state.metricMode.charts) { chart in
-                            Toggle(chart.title, isOn: chartBinding(chart)).font(.title3.weight(.semibold))
+                            Toggle(chart.title(normalized: state.showsNormalizedMetrics), isOn: chartBinding(chart))
+                                .font(.title3.weight(.semibold))
                             ForEach(chart.kinds) { k in
                                 Toggle(k.label, isOn: metricBinding(k)).font(.title3).padding(.leading, 18)
                             }
@@ -605,12 +611,14 @@ struct ContentView: View {
                             ? t.date(atVideoTime: visibleRange.lowerBound)...t.date(atVideoTime: visibleRange.upperBound)
                             : t.fullDomain(durationSeconds: state.playbackDuration)
                     }
+                    // 人物ごとの指標（複数人モード）は正規化した座標（肩幅単位）なので，縦軸の範囲と見出しを切り替える
+                    let normalized = state.showsNormalizedMetrics
                     VStack(alignment: .leading, spacing: 14) {
                         ForEach(state.metricMode.charts) { chart in
                             let kinds = chart.kinds.filter { isVisible($0, in: chart) }
                             if !kinds.isEmpty {
                                 MultiSeriesGraphView(
-                                    title: chart.title,
+                                    title: chart.title(normalized: normalized),
                                     series: kinds.map { k in
                                         MultiSeriesGraphView.Series(
                                             id: k.rawValue, label: k.label,
@@ -618,7 +626,7 @@ struct ContentView: View {
                                                 ?? timeline.map { $0.values[k] ?? [] } ?? state.history[k],
                                             color: color(for: k))
                                     },
-                                    unit: chart.unit, range: chart.yRange, times: times,
+                                    unit: chart.unit, range: chart.yRange(normalized: normalized), times: times,
                                     endTime: state.playbackURL != nil ? endTime : state.chartNow,
                                     fixedDomain: fullDomain,
                                     indexOffset: timeline != nil ? 0 : state.history.startIndex)
@@ -785,19 +793,25 @@ private struct BarLayout: Layout {
     }
 }
 
-/// 複数人モードの映像エリア：全体映像（各人の枠と番号を重ねる）＋人物ごとのタイル。
+/// 複数人モードの映像エリア：全体映像（各人の枠と番号を重ねる）＋人物ごとのタイル（分割）。
 /// 人物タイルは見えている番号の最大値まで並べ，いない番号は空きの枠を残す（PersonTiles.personTileCount）。
-/// 並べ方は PersonTiles.grid（4 タイル以下は横 1 列，5〜6 タイルは 2×3）。全体映像が左上，n 人目は n 番目
+/// 並べ方は PersonTiles.grid（4 タイル以下は横 1 列，5〜6 タイルは 2×3）。全体映像が左上，n 人目は n 番目。
+/// 複数人（重複）では全体映像と重ね合わせの 2 マス（横 1 列）にする
 private struct PeopleTileGrid: View {
     let frame: CGImage
     let boxes: [PersonBox]
     let tiles: [Int: CGImage]
     /// ライブのミラー表示。映像と枠の位置だけ反転し，番号の文字は反転しない
     let mirror: Bool
+    /// 複数人（重複）：人物タイルの代わりに重ね合わせ（overlay）を出す
+    var overlayMode = false
+    var overlay: PersonOverlay?
+    /// 重ね合わせの基準の人（overlay がまだ無いときの見出し用）
+    var reference = 1
     private let spacing = PersonTiles.tileSpacing
 
     var body: some View {
-        let count = PersonTiles.personTileCount(boxes)
+        let count = overlayMode ? 1 : PersonTiles.personTileCount(boxes)
         let g = PersonTiles.grid(personCount: count)
         GeometryReader { geo in
             let cw = max(1, (geo.size.width - spacing * CGFloat(g.columns - 1)) / CGFloat(g.columns))
@@ -805,11 +819,17 @@ private struct PeopleTileGrid: View {
             ZStack(alignment: .topLeading) {
                 fullView
                     .frame(width: cw, height: ch)
-                ForEach((0..<count).map { $0 + 1 }, id: \.self) { slot in
-                    let c = PersonTiles.cell(index: slot, personCount: count)
-                    personView(slot: slot, box: boxes.first { $0.slot == slot })
+                if overlayMode {
+                    overlayCell
                         .frame(width: cw, height: ch)
-                        .offset(x: CGFloat(c.column) * (cw + spacing), y: CGFloat(c.row) * (ch + spacing))
+                        .offset(x: cw + spacing)
+                } else {
+                    ForEach((0..<count).map { $0 + 1 }, id: \.self) { slot in
+                        let c = PersonTiles.cell(index: slot, personCount: count)
+                        personView(slot: slot, box: boxes.first { $0.slot == slot })
+                            .frame(width: cw, height: ch)
+                            .offset(x: CGFloat(c.column) * (cw + spacing), y: CGFloat(c.row) * (ch + spacing))
+                    }
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
@@ -840,6 +860,32 @@ private struct PeopleTileGrid: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(cgColor: SkeletonRenderer.sketchBackground))
+    }
+
+    /// 複数人（重複）の重ね合わせのマス。見出しとずれの説明はミラー表示でも反転しないよう，画像の上に後から重ねる
+    private var overlayCell: some View {
+        let ref = overlay?.reference ?? reference
+        return ZStack(alignment: .topLeading) {
+            Color(cgColor: SkeletonRenderer.sketchBackground)
+            if let img = overlay?.image {
+                Image(decorative: img, scale: 1)
+                    .resizable()
+                    .scaleEffect(x: mirror ? -1 : 1, y: 1)
+                    .aspectRatio(CGFloat(img.width) / CGFloat(max(1, img.height)), contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            badge("重ね合わせ（基準: \(ref)人目）", slot: ref).padding(6)
+            VStack(alignment: .leading, spacing: 4) {
+                Spacer(minLength: 0)
+                ForEach(overlay?.notes ?? []) { n in
+                    badge("\(n.slot)人目  \(n.text)", slot: n.slot)
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        }
+        .overlay(Rectangle().stroke(Color(white: 0.78), lineWidth: 2))
+        .clipped()
     }
 
     /// n 人目のタイル。その番号の人がいなければ（box が nil）空きの枠に「未検出」と出す

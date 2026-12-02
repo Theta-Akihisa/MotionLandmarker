@@ -211,7 +211,9 @@ nonisolated struct PersonHold: Sendable {
 
 /// 録画（{stem}_people.json）から復元した，人物ごとの枠と指標の時系列。
 /// 各人物エントリに "bbox" と "slot" が無い古い録画では nil（従来の 1 枚表示にフォールバックする）。
-/// people.json にはワールド座標が無いため，人物ごとの体のヨーは出ない（PlaybackTimeline の CSV からの復元と同じ制約）。
+/// 位置と向きの指標はライブと同じく正規化した座標から出す（PoseNormalizer．動画の縦横比を使う）。
+/// ワールド座標（"world"）の無い古い録画では，人物ごとの体のヨーは出ず（ロールは画像座標から出す），
+/// 正規化の体の向きの補正も画像の奥行きで代用する。
 nonisolated struct PeopleTrack: Sendable {
     /// 各フレームの timestamp_ms（metrics.csv と同じ値）
     let timestamps: [Int]
@@ -219,12 +221,17 @@ nonisolated struct PeopleTrack: Sendable {
     let boxes: [[PersonBox]]
     /// 人物番号 → 指標の時系列（timestamps と同じ長さ．その人がいないフレームは nil）
     let timelines: [Int: PlaybackTimeline]
+    /// 各フレームの人物番号 → 正規化した骨格（複数人（重複）の重ね合わせ用．顔は輪郭だけ）
+    var normalized: [[Int: NormPerson]] = []
+    /// 動画の幅 / 高さ（正規化に使った値）
+    var aspect: Double = 16.0 / 9.0
 
     var slots: [Int] { timelines.keys.sorted() }
     var firstTimestamp: Int { timestamps.first ?? 0 }
 
     /// 動画ファイル（video_overlay / video_raw / video_skeleton のいずれか）から同じ録画の people.json を探す
-    static func load(forVideo url: URL) -> PeopleTrack? {
+    /// aspect は動画の幅 / 高さ（人物ごとの指標と重ね合わせの正規化に使う）
+    static func load(forVideo url: URL, aspect: Double = 16.0 / 9.0) -> PeopleTrack? {
         let name = url.deletingPathExtension().lastPathComponent
         var stem = name
         for suffix in ["_overlay", "_raw", "_skeleton"] where name.hasSuffix(suffix) {
@@ -234,11 +241,11 @@ nonisolated struct PeopleTrack: Sendable {
         let jsonURL = root.appendingPathComponent("json").appendingPathComponent(stem)
             .appendingPathComponent("\(stem)_people.json")
         guard let data = try? Data(contentsOf: jsonURL) else { return nil }
-        return parse(data)
+        return parse(data, aspect: aspect)
     }
 
-    /// people.json の中身を解析する。ランドマークは指標の計算にだけ使い，保持しない
-    static func parse(_ data: Data) -> PeopleTrack? {
+    /// people.json の中身を解析する。ランドマークは指標の計算と，正規化した骨格（重ね合わせ用）にだけ使う
+    static func parse(_ data: Data, aspect: Double = 16.0 / 9.0) -> PeopleTrack? {
         guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
         func points(_ v: Any?) -> [Landmark] {
             guard let arr = v as? [[String: Any]] else { return [] }
@@ -254,10 +261,12 @@ nonisolated struct PeopleTrack: Sendable {
         var previous: [Int: LandmarkFrame] = [:]
         var hold = PersonHold()
         var hasBoxes = false
+        var normalized: [[Int: NormPerson]] = []
         for (i, row) in rows.enumerated() {
             let ts = (row["timestamp_ms"] as? NSNumber)?.intValue ?? (timestamps.last ?? 0)
             timestamps.append(ts)
             var present: [(slot: Int, bbox: CGRect)] = []
+            var norms: [Int: NormPerson] = [:]
             for person in row["people"] as? [[String: Any]] ?? [] {
                 guard let slot = (person["slot"] as? NSNumber)?.intValue, slot >= 1,
                       let bbox = LandmarkFrame.parseBox(person["bbox"]),
@@ -266,10 +275,13 @@ nonisolated struct PeopleTrack: Sendable {
                 present.append((slot, bbox))
                 var f = LandmarkFrame.empty(timestampMs: ts)
                 f.pose = points(person["pose"])
+                f.poseWorld = points(person["world"])   // 無い古い録画は空（画像座標で代用）
                 f.face = points(person["face"])
                 f.leftHand = points(person["left"])
                 f.rightHand = points(person["right"])
-                let m = MotionMetrics.compute(f, previous: previous[slot])
+                f.slot = slot
+                if let n = PoseNormalizer.normalize(f, aspect: aspect) { norms[slot] = n.compacted() }
+                let m = MotionMetrics.compute(f, previous: previous[slot], aspect: aspect)
                 previous[slot] = f
                 if values[slot] == nil {
                     // 途中から現れた人は，それまでのフレームを欠損で埋める
@@ -286,15 +298,17 @@ nonisolated struct PeopleTrack: Sendable {
                 }
             }
             boxes.append(hold.update(present, timestampMs: ts))
+            normalized.append(norms)
         }
         guard hasBoxes else { return nil }
         let timelines = values.mapValues { PlaybackTimeline(timestamps: timestamps, values: $0) }
-        return PeopleTrack(timestamps: timestamps, boxes: boxes, timelines: timelines)
+        return PeopleTrack(timestamps: timestamps, boxes: boxes, timelines: timelines,
+                           normalized: normalized, aspect: aspect)
     }
 
-    /// 動画の再生位置（秒）に対応するフレームの枠。動画の 0 秒は先頭フレームの timestamp_ms
-    func boxes(atVideoTime seconds: Double) -> [PersonBox] {
-        guard !timestamps.isEmpty else { return [] }
+    /// 動画の再生位置（秒）に対応するフレームの番号。動画の 0 秒は先頭フレームの timestamp_ms
+    func index(atVideoTime seconds: Double) -> Int? {
+        guard !timestamps.isEmpty else { return nil }
         let ms = firstTimestamp + Int((seconds * 1000).rounded())
         // timestamps は単調増加：ms 以下で最後のフレームを二分探索
         var lo = 0, hi = timestamps.count
@@ -302,6 +316,17 @@ nonisolated struct PeopleTrack: Sendable {
             let mid = (lo + hi) / 2
             if timestamps[mid] <= ms { lo = mid + 1 } else { hi = mid }
         }
-        return boxes[max(0, lo - 1)]
+        return max(0, lo - 1)
+    }
+
+    /// 動画の再生位置（秒）に対応するフレームの枠
+    func boxes(atVideoTime seconds: Double) -> [PersonBox] {
+        index(atVideoTime: seconds).map { boxes[$0] } ?? []
+    }
+
+    /// 動画の再生位置（秒）に対応するフレームの正規化した骨格（人物番号 → 骨格）
+    func normalized(atVideoTime seconds: Double) -> [Int: NormPerson] {
+        guard let i = index(atVideoTime: seconds), i < normalized.count else { return [:] }
+        return normalized[i]
     }
 }

@@ -8,6 +8,8 @@
 //  サイドカーは指定ディレクトリ（既定は実行ファイルからみた ../../../../landmarker）を uv run で直接使う。
 //  `MotionLandmarker --selftest` はサイドカーもカメラも使わず，純粋なロジック（タイルの並べ方，
 //  人物番号の割り当て，people.json の読み込みと古い形式へのフォールバック）だけを確かめる。
+//  `--selftest --normalize-fixture <fixtures/normalize_cases.json>` を付けると，複数人モードの正規化（PoseNormalizer）と
+//  人物ごとの指標が Python 版（scripts/make_normalize_fixture.py が書く期待値）と許容誤差内で一致するかも確かめる。
 //
 
 import AVFoundation
@@ -51,8 +53,15 @@ nonisolated enum SelfCheck {
     /// `--selftest [録画の動画...]`：純粋なロジックのチェック。失敗があれば 1 を返す。
     /// 動画を渡すと，その録画の people.json から復元した人物の番号・枠の有無を表示する（古い録画は「番号なし」）
     static func runLogicTests(arguments: [String] = []) -> Int32 {
-        if let i = arguments.firstIndex(of: "--selftest") {
-            for path in arguments.dropFirst(i + 1) {
+        // `--normalize-fixture <path>`：正規化の照合用データ（Python 版で生成）。録画の動画の一覧からは除く
+        var fixturePath: String?
+        var rest = arguments
+        if let j = rest.firstIndex(of: "--normalize-fixture") {
+            fixturePath = j + 1 < rest.count ? rest[j + 1] : ""
+            rest.removeSubrange(j..<min(j + 2, rest.count))
+        }
+        if let i = rest.firstIndex(of: "--selftest") {
+            for path in rest.dropFirst(i + 1) {
                 let url = URL(fileURLWithPath: path)
                 if let t = PeopleTrack.load(forVideo: url) {
                     let shown = t.boxes.map(PersonTiles.personTileCount)
@@ -119,17 +128,29 @@ nonisolated enum SelfCheck {
         check(held.map(\.slot) == [1, 2] && held[1].detected == false, "検出漏れの人は直前の枠を残す")
         check(hold.update([(1, box(0.1))], timestampMs: 2000).map(\.slot) == [1], "保持時間を過ぎたら消す")
 
-        // people.json：番号付きの形式と古い形式
-        func person(_ slot: Int?, _ x: Double) -> [String: Any] {
-            var d: [String: Any] = ["pose": NSNull(), "face": NSNull(), "left": NSNull(),
-                                    "right": (0..<21).map { _ in ["x": x, "y": 0.5, "z": 0.0] }]
+        // people.json：番号付きの形式と古い形式。
+        // 人物ごとの指標は正規化した座標から出すため（両肩が取れないと出ない），pose には肩幅のある姿勢を入れる
+        func person(_ slot: Int?, _ x: Double, world: Bool = false) -> [String: Any] {
+            let pose: [[String: Any]] = (0..<LandmarkFrame.poseCount).map { i in
+                let dx = i == 11 ? 0.03 : (i == 12 ? -0.03 : 0)
+                return ["x": x + dx, "y": 0.4, "z": 0.0, "visibility": 1.0]
+            }
+            var d: [String: Any] = ["pose": pose, "face": NSNull(), "left": NSNull(),
+                                    "right": (0..<21).map { i in ["x": x + 0.001 * Double(i), "y": 0.5, "z": 0.0] }]
             if let slot { d["slot"] = slot; d["bbox"] = [x, 0.2, 0.1, 0.5] }
+            if world {
+                // 本人の左肩（11）が奥へ下がった姿勢（体のヨーが出る）
+                d["world"] = (0..<LandmarkFrame.poseCount).map { i -> [String: Any] in
+                    i == 11 ? ["x": 0.15, "y": -0.4, "z": 0.1] : (i == 12 ? ["x": -0.15, "y": -0.4, "z": -0.1]
+                                                                  : ["x": 0.0, "y": 0.0, "z": 0.0])
+                }
+            }
             return d
         }
         let newRows: [[String: Any]] = [
             ["frame": 0, "timestamp_ms": 1000, "people": [person(1, 0.1), person(2, 0.5)]],
             ["frame": 1, "timestamp_ms": 1033, "people": [person(2, 0.52)]],
-            ["frame": 2, "timestamp_ms": 1066, "people": [person(2, 0.54), person(3, 0.8)]],
+            ["frame": 2, "timestamp_ms": 1066, "people": [person(2, 0.54, world: true), person(3, 0.8)]],
         ]
         let oldRows: [[String: Any]] = [["frame": 0, "timestamp_ms": 0, "people": [person(nil, 0.1)]]]
         if let data = try? JSONSerialization.data(withJSONObject: newRows), let t = PeopleTrack.parse(data) {
@@ -140,6 +161,21 @@ nonisolated enum SelfCheck {
                   "途中から現れた人は前を欠損で埋める")
             check(t.boxes(atVideoTime: 0.04).map(\.slot) == [1, 2], "再生位置 0.04 秒は 2 フレーム目（1 人目は保持）")
             check(t.boxes(atVideoTime: 10).map(\.slot) == [1, 2, 3], "末尾より後は最終フレーム")
+            check(t.timelines[2]?.values[.bodyYaw]?[2] != nil && t.timelines[2]?.values[.bodyYaw]?[1] == nil,
+                  "people.json の world があれば人物ごとの体のヨーを出す（無い古い録画は出ない）")
+            // 正規化した手首 x：両肩の中点が原点，肩幅 = 1（手首は x + 0 → 肩の中点と同じ位置で 0）
+            check(t.timelines[1]?.values[.rightWristX]?[0].map { abs($0) < 1e-4 } ?? false,
+                  "人物ごとの手首 x は正規化した座標（肩幅単位．両肩の中点が 0）")
+            check(t.normalized.count == 3 && t.normalized(atVideoTime: 0.07).keys.sorted() == [2, 3],
+                  "重ね合わせ用に各フレームの正規化した骨格を持つ")
+            if let ov = SkeletonRenderer.overlayView(norms: t.normalized(atVideoTime: 0.07), reference: 9,
+                                                      canvasAspect: 1.5) {
+                check(ov.image.height == SkeletonRenderer.overlayHeight && ov.image.width == 720
+                      && ov.reference == 2 && ov.notes.map(\.slot) == [3],
+                      "重ね合わせ：高さ固定・幅は縦横比から，基準がいなければ番号の最小の人，メモは基準以外の人")
+            } else {
+                check(false, "重ね合わせの画像を作れない")
+            }
         } else {
             check(false, "people.json（番号付き）を読めない")
         }
@@ -149,15 +185,162 @@ nonisolated enum SelfCheck {
         // 録画の書き出し：番号と枠があるときだけ slot / bbox を書く
         var frame = LandmarkFrame.empty(timestampMs: 0)
         frame.pose = (0..<LandmarkFrame.poseCount).map { _ in Landmark(x: 0.5, y: 0.5, z: 0) }
+        frame.poseWorld = (0..<LandmarkFrame.poseCount).map { _ in Landmark(x: 0.1, y: 0.2, z: 0.3) }
         frame.slot = 2
         frame.bbox = CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4)
         var rows: [[String: Any]] = []
         LandmarkJSON.appendPeople(frameIndex: 0, frame: frame, into: &rows)
         let p0 = (rows.first?["people"] as? [[String: Any]])?.first
         check(p0?["slot"] as? Int == 2 && (p0?["bbox"] as? [Double])?.count == 4, "people.json に slot / bbox を書く")
+        check((p0?["world"] as? [[String: Double]])?.count == LandmarkFrame.poseCount
+              && (p0?["world"] as? [[String: Double]])?.first?["z"] == 0.3, "people.json に world（pose のワールド座標）を書く")
+
+        // 正規化の基本：正面向きで肩が傾いていても，両肩は (±0.5, 0) に来る（左肩 11 が +x）
+        var tilted = LandmarkFrame.empty(timestampMs: 0)
+        tilted.pose = (0..<LandmarkFrame.poseCount).map { i in
+            i == 11 ? Landmark(x: 0.6, y: 0.45, z: 0) : (i == 12 ? Landmark(x: 0.4, y: 0.35, z: 0) : Landmark(x: 0.5, y: 0.6, z: 0))
+        }
+        if let n = PoseNormalizer.normalize(tilted, aspect: 16.0 / 9.0) {
+            let l = n.pose[11], r = n.pose[12]
+            check(abs(l.x - 0.5) < 1e-9 && abs(l.y) < 1e-9 && abs(r.x + 0.5) < 1e-9 && abs(r.y) < 1e-9,
+                  "正規化：両肩の中点が原点，肩が水平，肩幅 = 1")
+        } else {
+            check(false, "正規化：肩の取れる姿勢を正規化できない")
+        }
+        check(PoseNormalizer.normalize(LandmarkFrame.empty(timestampMs: 0), aspect: 1) == nil, "正規化：pose が無ければ nil")
+        check(abs(PoseNormalizer.foldDegrees(-350) - 10) < 1e-9 && abs(PoseNormalizer.foldDegrees(190) - 170) < 1e-9,
+              "角度の差は ±180° に折り返して絶対値")
+        let wristX = MetricChart.all.first { $0.id == "wristX" }!
+        check(wristX.yRange(normalized: false) == 0...1 && wristX.yRange(normalized: true) == -3...3
+              && wristX.title(normalized: true) == "手首 x [肩幅]", "正規化した指標のグラフは縦軸範囲と見出しを切り替える")
+
+        if let fixturePath { checkNormalizeFixture(fixturePath, check) }
 
         print(failures == 0 ? "all logic checks passed" : "\(failures) check(s) failed")
         return failures == 0 ? 0 : 1
+    }
+
+    /// 正規化（PoseNormalizer）と人物ごとの指標を Python 版の結果（scripts/make_normalize_fixture.py が書く
+    /// fixtures/normalize_cases.json）と照合する。各ケースは連続したフレームで，速度は直前のケースの同じ番号の人物との差
+    private static func checkNormalizeFixture(_ path: String, _ check: (Bool, String) -> Void) {
+        guard let data = FileManager.default.contents(atPath: path),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let aspect = (root["aspect"] as? NSNumber)?.doubleValue,
+              let cases = root["cases"] as? [[String: Any]] else {
+            check(false, "正規化の照合用データを読めない: \(path)")
+            return
+        }
+        let tol = (root["tolerance"] as? NSNumber)?.doubleValue ?? 1e-6
+        func rows(_ v: Any?) -> [[Double]] {
+            (v as? [[NSNumber]])?.map { $0.map(\.doubleValue) } ?? []
+        }
+        func landmarks(_ v: Any?) -> [Landmark] {
+            rows(v).map { r in Landmark(x: r[0], y: r[1], z: r[2], visibility: r.count > 3 ? r[3] : 1) }
+        }
+        var maxErr = 0.0, maxWhere = ""
+        var problems: [String] = []
+        var people = 0
+        /// 期待値との差を記録する（形の違いは problems に入れる）
+        func cmp(_ a: Double, _ b: Double, _ what: @autoclosure () -> String) {
+            let e = abs(a - b)
+            if !(e <= tol) { problems.append("\(what()): swift=\(a) python=\(b)") }
+            if !e.isFinite { maxErr = .infinity; maxWhere = what() } else if e > maxErr { maxErr = e; maxWhere = what() }
+        }
+        func cmpPoints(_ a: [SIMD2<Double>], _ b: [[Double]], _ what: String) {
+            guard a.count == b.count else { problems.append("\(what): 点の数 \(a.count) != \(b.count)"); return }
+            for (i, (p, q)) in zip(a, b).enumerated() {
+                cmp(p.x, q[0], "\(what)[\(i)].x"); cmp(p.y, q[1], "\(what)[\(i)].y")
+            }
+        }
+        func cmpNorm(_ n: NormPerson?, _ e: Any?, _ what: String) {
+            guard let e = e as? [String: Any] else {
+                if n != nil { problems.append("\(what): Swift だけ正規化できた") }
+                return
+            }
+            guard let n else { problems.append("\(what): Swift で正規化できない"); return }
+            let pose = rows(e["pose"])
+            cmpPoints(n.pose, pose.map { Array($0.prefix(2)) }, "\(what).pose")
+            if pose.count == n.poseVisibility.count {
+                for (i, r) in pose.enumerated() where r.count > 2 { cmp(n.poseVisibility[i], r[2], "\(what).pose[\(i)].vis") }
+            }
+            cmpPoints(n.face, rows(e["face"]), "\(what).face")
+            cmpPoints(n.leftHand, rows(e["left"]), "\(what).left")
+            cmpPoints(n.rightHand, rows(e["right"]), "\(what).right")
+        }
+
+        var previous: [Int: LandmarkFrame] = [:]
+        for (ci, c) in cases.enumerated() {
+            let ts = (c["timestamp_ms"] as? NSNumber)?.intValue ?? 0
+            let refSlot = (c["reference"] as? NSNumber)?.intValue ?? 1
+            let entries = c["people"] as? [[String: Any]] ?? []
+            var frames: [Int: LandmarkFrame] = [:]
+            var order: [Int] = []
+            for e in entries {
+                guard let input = e["input"] as? [String: Any],
+                      let slot = (input["slot"] as? NSNumber)?.intValue else { continue }
+                var f = LandmarkFrame.empty(timestampMs: ts)
+                f.pose = landmarks(input["pose"])
+                f.poseWorld = landmarks(input["world"])
+                f.face = landmarks(input["face"])
+                f.leftHand = landmarks(input["left"])
+                f.rightHand = landmarks(input["right"])
+                f.slot = slot
+                frames[slot] = f
+                order.append(slot)
+            }
+            let norms = frames.mapValues { PoseNormalizer.normalize($0, aspect: aspect) }
+            let ref = norms[refSlot] ?? nil
+            for (e, slot) in zip(entries, order) {
+                people += 1
+                let tag = "case\(ci).slot\(slot)"
+                let n = norms[slot] ?? nil
+                cmpNorm(n, e["normalized"], "\(tag).normalized")
+                // 人物ごとの指標（aspect 付き．速度は前のケースの同じ番号の人物との差）
+                let m = MotionMetrics.compute(frames[slot]!, previous: previous[slot], aspect: aspect)
+                let em = (e["metrics"] as? [String: NSNumber]) ?? [:]
+                let swiftKeys = Set(m.keys.map(\.rawValue)), pyKeys = Set(em.keys)
+                if swiftKeys != pyKeys {
+                    problems.append("\(tag).metrics: 項目が違う swift だけ=\(swiftKeys.subtracting(pyKeys).sorted()) "
+                                    + "python だけ=\(pyKeys.subtracting(swiftKeys).sorted())")
+                }
+                for (k, v) in m { if let ev = em[k.rawValue] { cmp(v, ev.doubleValue, "\(tag).metrics.\(k.rawValue)") } }
+
+                guard e["retargeted"] != nil || e["bone_angle_diffs"] != nil || e["joint_offsets"] != nil else { continue }
+                guard let n, let ref else { problems.append("\(tag): 基準の人か本人を正規化できない"); continue }
+                let rt = PoseNormalizer.retarget(n, to: ref)
+                cmpNorm(rt, e["retargeted"], "\(tag).retargeted")
+                // 録画の再生で持つ縮めた形（顔は輪郭だけ）でも同じ結果になるか
+                let rtc = PoseNormalizer.retarget(n.compacted(), to: ref.compacted())
+                cmpPoints(rtc.faceOval, rt.faceOval.map { [$0.x, $0.y] }, "\(tag).retargeted(compacted).faceOval")
+                // 骨の向きの差は合わせ込む前の人で，ずれの点は合わせ込んだ人で比べる（生成スクリプトと同じ）
+                let diffs = PoseNormalizer.boneAngleDiffs(n, ref)
+                let eDiffs = e["bone_angle_diffs"] as? [[Any]] ?? []
+                if diffs.map(\.name) != eDiffs.map({ $0.first as? String ?? "" }) {
+                    problems.append("\(tag).bone_angle_diffs: 部位が違う \(diffs.map(\.name))")
+                } else {
+                    for (d, ed) in zip(diffs, eDiffs) {
+                        cmp(d.degrees, (ed[1] as? NSNumber)?.doubleValue ?? .nan, "\(tag).bone_angle_diffs.\(d.name)")
+                    }
+                }
+                let offs = PoseNormalizer.jointOffsets(rt, ref)
+                let eOffs = e["joint_offsets"] as? [[Any]] ?? []
+                if offs.map(\.name) != eOffs.map({ $0.first as? String ?? "" }) {
+                    problems.append("\(tag).joint_offsets: 点が違う \(offs.map(\.name))")
+                } else {
+                    for (o, eo) in zip(offs, eOffs) {
+                        let pt = (eo[1] as? [NSNumber])?.map(\.doubleValue) ?? [.nan, .nan]
+                        cmp(o.point.x, pt[0], "\(tag).joint_offsets.\(o.name).x")
+                        cmp(o.point.y, pt[1], "\(tag).joint_offsets.\(o.name).y")
+                        cmp(o.distance, (eo[2] as? NSNumber)?.doubleValue ?? .nan, "\(tag).joint_offsets.\(o.name).d")
+                    }
+                }
+            }
+            previous = frames
+        }
+        for p in problems.prefix(20) { print("     \(p)") }
+        check(problems.isEmpty && !cases.isEmpty,
+              "正規化の照合（Python 版と一致）: \(cases.count) ケース / \(people) 人，最大誤差 \(String(format: "%.3g", maxErr))（\(maxWhere)）"
+              + "（許容 \(tol)）" + (problems.isEmpty ? "" : "，不一致 \(problems.count) 件"))
     }
 
     /// 人物タイルの切り出し：枠の形・大きさによらず画像の大きさが一定か，画像の外にはみ出した部分が

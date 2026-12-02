@@ -7,8 +7,9 @@
 //    results_data/csv/{stem}/{stem}_metrics.csv   （グラフ用の指標．再生時に波形を出すために使う）
 //    results_data/json/{stem}/{stem}_people.json  （複数人モードのみ．全員分のランドマーク．先頭が中央の人物）
 //      各人物エントリは pose / face / left / right に加えて "bbox": [x, y, w, h]（人物の枠．元画像に対する
-//      正規化 0〜1）と "slot": 人物番号（1 始まり．フレームをまたいで同じ人は同じ番号）を持つ（Python 版と共通）．
-//      番号の無い古い録画には無く，再生時は従来の 1 枚表示になる．
+//      正規化 0〜1）と "slot": 人物番号（1 始まり．フレームをまたいで同じ人は同じ番号）と
+//      "world": pose のワールド座標（33 点の x, y, z．メートル．腰の中点が原点．正規化に使う）を持つ（Python 版と共通）．
+//      番号の無い古い録画には無く，再生時は従来の 1 枚表示になる．world の無い録画は画像座標で代用して正規化する．
 //  複数人モードでも face / hand / pose の CSV / JSON は中央の人物だけ（1 人モードと同じ形式）．
 //    results_data/json/{stem}/{stem}_{face,hand,pose}.json
 //    results_data/video_raw/{stem}_raw.mp4          （生映像）
@@ -284,7 +285,7 @@ nonisolated enum LandmarkJSON {
         pose.append(["frame": frameIndex, "timestamp_ms": frame.timestampMs, "landmarks": p])
     }
 
-    /// 複数人モード：全員分（先頭が中央の人物）を 1 行にまとめる。人物番号と枠があれば "slot" / "bbox" も書く
+    /// 複数人モード：全員分（先頭が中央の人物）を 1 行にまとめる。人物番号と枠があれば "slot" / "bbox" / "world" も書く
     static func appendPeople(frameIndex: Int, frame: LandmarkFrame, into rows: inout [[String: Any]]) {
         func person(_ f: LandmarkFrame) -> [String: Any] {
             func xyz(_ lms: [Landmark], count: Int) -> Any {
@@ -300,6 +301,10 @@ nonisolated enum LandmarkJSON {
             if let slot = f.slot, let b = f.bbox {
                 d["bbox"] = [Double(b.minX), Double(b.minY), Double(b.width), Double(b.height)]
                 d["slot"] = slot
+                // ワールド座標は体の向きの補正（正規化）に使う。無ければ書かない
+                if f.poseWorld.count == LandmarkFrame.poseCount {
+                    d["world"] = xyz(f.poseWorld, count: LandmarkFrame.poseCount)
+                }
             }
             return d
         }

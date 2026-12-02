@@ -22,22 +22,38 @@ final class AppState {
     var drawOptions = DrawOptions() {
         didSet { pipeline?.setDrawOptions(drawOptions) }
     }
-    /// 人数モード（1 人 / 複数人）。次回起動時も保持する
+    /// 人数モード（1 人 / 複数人（分割）/ 複数人（重複））。次回起動時も保持する。
+    /// 保存値は 1: 1 人，2: 複数人（分割．以前の「複数人」と同じ値），3: 複数人（重複）
     enum PersonMode: Int, CaseIterable, Identifiable {
-        case single = 1, multi = 2
+        case single = 1, multi = 2, overlay = 3
         var id: Int { rawValue }
-        var label: String { self == .single ? "1人" : "複数人" }
+        var label: String {
+            switch self {
+            case .single: return "1人"
+            case .multi: return "複数人（分割）"
+            case .overlay: return "複数人（重複）"
+            }
+        }
+        /// 複数人の検出（YOLO ＋人物ごとの Holistic）を使うか。分割と重複は見せ方が違うだけで検出は同じ
+        var isMulti: Bool { self != .single }
+        /// サイドカーに送るモード（1: 1 人，2: 複数人）
+        var sidecarMode: Int { isMulti ? 2 : 1 }
     }
     var personMode: PersonMode = PersonMode(rawValue: UserDefaults.standard.integer(forKey: "personMode")) ?? .single {
         didSet {
             UserDefaults.standard.set(personMode.rawValue, forKey: "personMode")
             guard oldValue != personMode else { return }
+            pipeline?.setOverlayView(personMode == .overlay)
+            // 再生中・一時停止中も今のフレームを新しい見せ方で描き直す
+            videoOutputNeedsRefresh = true
+            // 分割 ↔ 重複 は検出が同じなので，サイドカーも人物番号も履歴もそのまま（見せ方だけ変える）
+            guard oldValue.isMulti != personMode.isMulti else { return }
             // 人物番号は追跡 ID ごとに振り直されるので，表示と人物ごとの履歴を捨てる
             livePeople = MultiPersonOutput()
             resetSlotHistories()
             guard let pipeline else { return }
             isSwitchingPersonMode = true
-            pipeline.setPersonMode(personMode.rawValue)
+            pipeline.setPersonMode(personMode.sidecarMode)
         }
     }
     /// モード切り替え中（モデルの読み込み中）
@@ -55,18 +71,26 @@ final class AppState {
     var metricMode: MetricMode = MetricMode(rawValue: UserDefaults.standard.string(forKey: "metricMode") ?? "") ?? .upperBody {
         didSet { UserDefaults.standard.set(metricMode.rawValue, forKey: "metricMode") }
     }
-    /// 複数人モードでグラフに出す人物の番号（1 始まり）。ライブと再生で共通
+    /// 複数人モードでグラフに出す人物の番号（1 始まり）。ライブと再生で共通。
+    /// 複数人（重複）では重ね合わせの基準の人も兼ねる
     var selectedPerson = 1 {
         didSet {
             guard oldValue != selectedPerson else { return }
             historyDirty = true
             refreshGraphTimeline()
+            pipeline?.setReferenceSlot(selectedPerson)
+            videoOutputNeedsRefresh = true   // 一時停止中も重ね合わせを描き直す
         }
     }
     /// グラフの人物セレクタに出す番号。複数人モードのライブは 1〜5，再生は録画に出てくる番号。それ以外は空（セレクタを出さない）
     var personChoices: [Int] {
         if playbackURL != nil { return playbackPeople?.slots ?? [] }
-        return personMode == .multi ? Array(1...PersonTiles.maxPeople) : []
+        return personMode.isMulti ? Array(1...PersonTiles.maxPeople) : []
+    }
+    /// グラフに人物ごとの正規化した指標（肩幅単位）を出しているか（複数人モードのライブと，人物番号付きの録画の再生）。
+    /// 縦軸の範囲と見出しを切り替える
+    var showsNormalizedMetrics: Bool {
+        playbackURL != nil ? playbackPeople != nil : personMode.isMulti
     }
     /// 人物タイルの数 → 表示のマスの縦横比。映像エリアの大きさが変わるたびに画面側から設定し，
     /// ライブ（パイプライン）と再生の切り出しを合わせ直す
@@ -126,6 +150,10 @@ final class AppState {
     var playbackFrame: CGImage?
     var playbackBoxes: [PersonBox] = []
     var playbackTiles: [Int: CGImage] = [:]
+    /// 再生の複数人（重複）表示用：現在のフレームの重ね合わせ
+    var playbackOverlay: PersonOverlay?
+    /// playbackFrame の動画上の時刻（秒）
+    @ObservationIgnored private var playbackFrameSeconds: Double = 0
     @ObservationIgnored private var videoOutput: AVPlayerItemVideoOutput?
     @ObservationIgnored private var frameTimer: Timer?
 
@@ -138,15 +166,16 @@ final class AppState {
         playbackAllTimes = graphTimeline?.allTimes ?? []
     }
 
-    /// タイル表示の材料（全体映像，人物の枠，人物タイル）。nil なら従来の 1 枚表示。
-    /// 複数人モードのライブ，または人物番号付きの録画の再生（映像の種類が非表示でないとき）
-    var tileSource: (frame: CGImage, boxes: [PersonBox], tiles: [Int: CGImage])? {
+    /// タイル表示の材料（全体映像，人物の枠，人物タイル，重ね合わせ）。nil なら従来の 1 枚表示。
+    /// 複数人モードのライブ，または人物番号付きの録画の再生（映像の種類が非表示でないとき）。
+    /// 複数人（重複）では人物タイルの代わりに重ね合わせ（overlay）を使う
+    var tileSource: (frame: CGImage, boxes: [PersonBox], tiles: [Int: CGImage], overlay: PersonOverlay?)? {
         if playbackURL != nil {
             guard playbackPeople != nil, playbackVariant != .hidden, let f = playbackFrame else { return nil }
-            return (f, playbackBoxes, playbackTiles)
+            return (f, playbackBoxes, playbackTiles, personMode == .overlay ? playbackOverlay : nil)
         }
-        guard personMode == .multi, liveStyle != .hidden, let img = displayImage else { return nil }
-        return (img, livePeople.boxes, livePeople.tiles)
+        guard personMode.isMulti, liveStyle != .hidden, let img = displayImage else { return nil }
+        return (img, livePeople.boxes, livePeople.tiles, personMode == .overlay ? livePeople.overlay : nil)
     }
     /// 動画の再生位置（秒）
     var playbackSeconds: Double = 0
@@ -270,11 +299,13 @@ final class AppState {
             if track.nominalFrameRate > 0 { playbackFPS = Double(track.nominalFrameRate) }
         }
         // 波形は同じ録画の CSV から復元する（別スレッドで読む）
+        let aspect = Double(playbackAspect)
         Task.detached { [url] in
             let t = PlaybackTimeline.load(forVideo: url)
             await MainActor.run { if self.playbackURL == url { self.playbackTimeline = t } }
-            // 複数人モードの録画なら人物ごとの枠と指標も読む（people.json は大きいことがあるので別スレッドで）
-            let people = PeopleTrack.load(forVideo: url)
+            // 複数人モードの録画なら人物ごとの枠と指標も読む（people.json は大きいことがあるので別スレッドで）。
+            // 人物ごとの指標と重ね合わせは動画の縦横比で正規化する
+            let people = PeopleTrack.load(forVideo: url, aspect: aspect)
             await MainActor.run {
                 guard self.playbackURL == url, let people else { return }
                 if !people.slots.contains(self.selectedPerson), let first = people.slots.first {
@@ -315,6 +346,7 @@ final class AppState {
         playbackFrame = nil
         playbackBoxes = []
         playbackTiles = [:]
+        playbackOverlay = nil
     }
 
     /// 新しいフレームがあれば取り出し，その時刻の人物の枠で人物タイルを切り出す。
@@ -329,12 +361,22 @@ final class AppState {
             // 枠は表示するフレームの時刻で引く（再生位置の通知を待たずに映像と揃う）
             let seconds = shown.isValid && shown.seconds.isFinite ? shown.seconds : playbackSeconds
             playbackFrame = image
+            playbackFrameSeconds = seconds
             playbackBoxes = people.boxes(atVideoTime: seconds)
         } else if !videoOutputNeedsRefresh || playbackFrame == nil {
             return
         }
         videoOutputNeedsRefresh = false
         guard let image = playbackFrame else { return }
+        if personMode == .overlay {
+            // 複数人（重複）：正規化した全員の骨格の重ね合わせ（基準はグラフの人物）。マスは全体映像＋重ね合わせの 2 つ
+            playbackTiles = [:]
+            playbackOverlay = SkeletonRenderer.overlayView(
+                norms: people.normalized(atVideoTime: playbackFrameSeconds), reference: selectedPerson,
+                canvasAspect: tileAspects[1] ?? PersonTiles.defaultAspect, options: drawOptions)
+            return
+        }
+        playbackOverlay = nil
         var tiles: [Int: CGImage] = [:]
         let size = CGSize(width: image.width, height: image.height)
         let aspect = tileAspects[PersonTiles.personTileCount(playbackBoxes)] ?? PersonTiles.defaultAspect
@@ -446,20 +488,23 @@ final class AppState {
         pipeline.setDrawOptions(drawOptions)
         pipeline.setLiveStyle(liveStyle)
         pipeline.setTileAspects(tileAspects)
+        pipeline.setOverlayView(personMode == .overlay)
+        pipeline.setReferenceSlot(selectedPerson)
         client.onReady = {
             Task { @MainActor in
                 self.sidecarState = .ready
                 // 前回のモードが複数人なら起動後に切り替える（サイドカーは 1 人モードで起動する）
-                if self.personMode == .multi {
+                if self.personMode.isMulti {
                     self.isSwitchingPersonMode = true
-                    pipeline.setPersonMode(self.personMode.rawValue)
+                    pipeline.setPersonMode(self.personMode.sidecarMode)
                 }
             }
         }
         client.onMode = { m in
             Task { @MainActor in
                 self.isSwitchingPersonMode = false
-                if let mode = PersonMode(rawValue: m), mode != self.personMode { self.personMode = mode }
+                // サイドカーは 1 / 2 しか返さない。複数人（分割 / 重複）のどちらでも 2 なので，検出の種類だけを比べる
+                if let mode = PersonMode(rawValue: m), mode.isMulti != self.personMode.isMulti { self.personMode = mode }
             }
         }
         client.onExit = { code, log in
@@ -490,7 +535,7 @@ final class AppState {
         recordedFrames = recorded
         let receivedAt = Date()
         liveHistory.push(metrics, at: receivedAt)
-        if personMode == .multi {
+        if personMode.isMulti {
             // 全員分を同じ時刻で積む（その人がいないフレームは欠損になる）
             for slot in 1...PersonTiles.maxPeople {
                 liveSlotHistories[slot, default: MetricHistory(capacity: 600)].push(people.metrics[slot] ?? [:], at: receivedAt)
@@ -515,7 +560,7 @@ final class AppState {
         chartNow = Date()
         guard historyDirty else { return }
         historyDirty = false
-        history = personMode == .multi
+        history = personMode.isMulti
             ? liveSlotHistories[selectedPerson, default: MetricHistory(capacity: 600)] : liveHistory
     }
 
@@ -541,7 +586,7 @@ final class AppState {
         let stem = "live_" + f.string(from: Date())
         playbackURL = nil
         do {
-            try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: personMode == .multi)
+            try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: personMode.isMulti)
             isRecording = true
             recordedFrames = 0
             statusMessage = nil
@@ -604,7 +649,7 @@ final class AppState {
         pipeline.setCameraPaused(true)
         camera.stop()   // 動画処理中もカメラを止める
         let outputRoot = self.outputRoot
-        let multi = personMode == .multi
+        let multi = personMode.isMulti
         Task.detached { [self] in
             let result = Result {
                 try VideoImporter.run(videoURL: url, outputRoot: outputRoot, pipeline: pipeline,
