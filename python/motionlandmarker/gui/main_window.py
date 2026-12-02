@@ -588,6 +588,7 @@ class MainWindow(QMainWindow):
         self.status_label.setToolTip(msg)
         self.status_label.setStyleSheet("color: red")
         self.switching_mode = False
+        self._refresh_buttons()     # 切り替え中に押せなくした人数の選択を戻す
         print("inference error:", msg, file=sys.stderr, flush=True)
 
     def _on_mode_changed(self, mode: int):
@@ -598,6 +599,7 @@ class MainWindow(QMainWindow):
         self.history_dirty = True
         self._update_slot_selector()
         self._update_status()
+        self._refresh_buttons()     # 切り替え中に押せなくした人数の選択を戻す
         # 再生中は表示（分割 / 重複）だけを切り替える．一時停止中も今のフレームを描き直す
         if self.playback.url is not None and not self.playback.playing:
             self.playback.seek(self.playback.index)
@@ -682,6 +684,7 @@ class MainWindow(QMainWindow):
             return
         self.switching_mode = True
         self._update_status()
+        self._refresh_buttons()     # 切り替えが終わるまで人数の選択を押せなくする（_on_mode_changed で戻す）
         self._set_mode.emit(mode)
 
     def _on_video_resized(self):
