@@ -270,6 +270,10 @@ struct ContentView: View {
                             ProgressView().controlSize(.small)
                                 .opacity(state.isSwitchingPersonMode ? 1 : 0)
                         }
+                        // 深度推定（全モードの補助．研究用途のみ．既定はオフ）。禁止されていれば押せない
+                        Toggle("深度（研究用）", isOn: $state.depthEnabled)
+                            .disabled(state.depthDisabledReason != nil || state.isImporting)
+                            .help(state.depthDisabledReason.map { "深度推定は使えません：\($0)" } ?? DepthPolicy.helpText)
                     }
                     Divider().frame(height: 44 * uiScale)
                     if state.playbackURL != nil {
@@ -379,12 +383,15 @@ struct ContentView: View {
                     PeopleTileGrid(frame: tiles.frame, boxes: tiles.boxes, tiles: tiles.tiles,
                                    mirror: state.playbackURL == nil && mirrorLive,
                                    overlayMode: state.personMode == .overlay, overlay: tiles.overlay,
-                                   reference: state.selectedPerson)
+                                   reference: state.selectedPerson, distances: tiles.distances)
                 } else if state.playbackURL != nil {
                     // 録画の再生（カメラ映像と同じ領域に表示）
                     PlayerView(player: state.player)
                         .aspectRatio(state.playbackAspect, contentMode: .fit)
                         .background(Color(cgColor: SkeletonRenderer.sketchBackground))
+                } else if let img = state.displayImage, state.showsDepthPreview {
+                    // 1 人モードで深度推定がオン：左にプレビュー映像，右に深度の画像（複数人（重複）の 2 マスと同じ並べ方）
+                    DepthPreviewGrid(frame: img, preview: state.liveDepthPreview, mirror: mirrorLive)
                 } else if let img = state.displayImage {
                     Image(decorative: img, scale: 1)
                         .resizable()
@@ -467,6 +474,16 @@ struct ContentView: View {
                     .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                // 1 人モードの深度推定：カメラからの距離と肩幅（ライブと，{stem}_depth.json のある録画の再生）
+                if let badge = state.depthBadge {
+                    Text(badge)
+                        .font(.callout.weight(.medium)).monospacedDigit().foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(.black.opacity(0.6), in: Capsule())
+                        .padding(8)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if state.isRecording {
                     HStack(spacing: 5) {
@@ -490,7 +507,10 @@ struct ContentView: View {
                 if case .preparing(let msg) = state.sidecarState { Text(msg) }
             case .ready:
                 Circle().fill(.green).frame(width: 8, height: 8)
-                Text(String(format: "MediaPipe %.1f fps", state.inferenceFPS)).monospacedDigit()
+                let depth = state.depthStatusText
+                Text(String(format: "MediaPipe %.1f fps", state.inferenceFPS) + (depth.isEmpty ? "" : "（\(depth)）"))
+                    .monospacedDigit()
+                    .help(state.depthStatusDetail ?? "")
             case .failed(let msg):
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(msg).lineLimit(2).help(msg)
@@ -793,6 +813,66 @@ private struct BarLayout: Layout {
     }
 }
 
+/// 1 人モードで深度推定がオンのときの映像エリア：左にプレビュー映像，右に深度の画像（サイドカーが色を付けたもの．
+/// 近い = 赤・黄，遠い = 青）。マスの並べ方と大きさは複数人（重複）の 2 マス（PersonTiles.grid(personCount: 1)）と同じ。
+/// ミラー表示では画像だけ反転し，見出しの文字は反転しない
+private struct DepthPreviewGrid: View {
+    let frame: CGImage
+    /// 最後に受け取った深度の画像（まだ無ければ nil）
+    let preview: DepthPreview?
+    let mirror: Bool
+    private let spacing = PersonTiles.tileSpacing
+
+    var body: some View {
+        let g = PersonTiles.grid(personCount: 1)
+        GeometryReader { geo in
+            let cw = max(1, (geo.size.width - spacing * CGFloat(g.columns - 1)) / CGFloat(g.columns))
+            let ch = max(1, (geo.size.height - spacing * CGFloat(g.rows - 1)) / CGFloat(g.rows))
+            let c = PersonTiles.cell(index: 1, personCount: 1)
+            ZStack(alignment: .topLeading) {
+                image(frame)
+                    .frame(width: cw, height: ch)
+                    .background(Color(cgColor: SkeletonRenderer.sketchBackground))
+                depthCell
+                    .frame(width: cw, height: ch)
+                    .offset(x: CGFloat(c.column) * (cw + spacing), y: CGFloat(c.row) * (ch + spacing))
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+        }
+    }
+
+    private func image(_ img: CGImage) -> some View {
+        Image(decorative: img, scale: 1)
+            .resizable()
+            .scaleEffect(x: mirror ? -1 : 1, y: 1)
+            .aspectRatio(CGFloat(img.width) / CGFloat(max(1, img.height)), contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var depthCell: some View {
+        ZStack(alignment: .topLeading) {
+            Color(cgColor: SkeletonRenderer.sketchBackground)
+            if let preview {
+                image(preview.image)
+            } else {
+                Text(DepthText.previewPending).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if let preview {
+                // 見出しは複数人のタイルの見出しと同じ描き方（画像の上に後から重ねるのでミラー表示でも反転しない）
+                Text(preview.title)
+                    .font(.caption.weight(.bold)).monospacedDigit()
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color(white: 0.78), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(6)
+            }
+        }
+        .overlay(Rectangle().stroke(Color(white: 0.78), lineWidth: 2))
+        .clipped()
+    }
+}
+
 /// 複数人モードの映像エリア：全体映像（各人の枠と番号を重ねる）＋人物ごとのタイル（分割）。
 /// 人物タイルは見えている番号の最大値まで並べ，いない番号は空きの枠を残す（PersonTiles.personTileCount）。
 /// 並べ方は PersonTiles.grid（4 タイル以下は横 1 列，5〜6 タイルは 2×3）。全体映像が左上，n 人目は n 番目。
@@ -808,6 +888,8 @@ private struct PeopleTileGrid: View {
     var overlay: PersonOverlay?
     /// 重ね合わせの基準の人（overlay がまだ無いときの見出し用）
     var reference = 1
+    /// 人物番号 → カメラからの距離（m．深度推定を使ったときだけ．枠とタイルの見出しに足す）
+    var distances: [Int: Double] = [:]
     private let spacing = PersonTiles.tileSpacing
 
     var body: some View {
@@ -853,8 +935,11 @@ private struct PeopleTileGrid: View {
                             .stroke(Self.color(b.slot), style: StrokeStyle(lineWidth: 2, dash: b.detected ? [] : [6, 4]))
                             .frame(width: r.width, height: r.height)
                             .position(x: r.midX, y: r.midY)
-                        badge("\(b.slot)", slot: b.slot)
-                            .position(x: r.minX + 12, y: r.minY + 11)
+                        let label = "\(b.slot)" + (b.detected ? DepthText.distanceSuffix(distances[b.slot]) : "")
+                        // 左上を枠の左上に合わせる（距離を足すと幅が変わるので中心ではなく左上で置く）
+                        badge(label, slot: b.slot)
+                            .fixedSize()
+                            .offset(x: r.minX + 2, y: r.minY + 2)
                     }
                 }
             }
@@ -902,7 +987,8 @@ private struct PeopleTileGrid: View {
                     .aspectRatio(CGFloat(img.width) / CGFloat(max(1, img.height)), contentMode: .fit)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            badge("\(slot)人目", slot: slot).padding(6)
+            badge("\(slot)人目" + (box?.detected == true ? DepthText.distanceSuffix(distances[slot]) : ""), slot: slot)
+                .padding(6)
         }
         .overlay(Rectangle().stroke(Self.color(slot), lineWidth: 2))
         .opacity(box?.detected ?? true ? 1 : 0.6)

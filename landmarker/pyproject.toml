@@ -10,8 +10,19 @@ dependencies = [
     "ultralytics>=8.4.211",
 ]
 
+[project.optional-dependencies]
+# 深度推定（Apple Depth Pro 2．全モードの補助．既定では入れない）．アプリで「深度（研究用）」を初めてオンにしたときだけ
+# uv sync --extra depth で入れる（SidecarBootstrap.sync）．torch は ultralytics の依存として既に入っている．
+# コードは Apple のサンプルコードのライセンス，学習済みの重み（初回の推定時に自動でダウンロード．アプリには含めない）は
+# Apple Machine Learning Research Model License で「非営利の研究目的に限る」．PyPI に無いので Git の版を固定する
+# （Python 版 python/pyproject.toml と同じ版）
+depth = ["depth_pro_2"]
+
 # cv2 を提供するパッケージを opencv-contrib-python（mediapipe の依存）の1つにまとめる．
 # opencv-python（ultralytics の依存）や -headless が同居すると同じ cv2/ のファイルを奪い合い，
 # 版がずれると別の版が黙って読み込まれる．マーカーが常に偽になる指定で opencv-python を外す．
 [tool.uv]
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
+
+[tool.uv.sources]
+depth_pro_2 = { git = "https://github.com/apple-aiml-research/ml-depth-pro-2", rev = "aa389cbb0b74341664ed663a0966c859905cd6c0" }

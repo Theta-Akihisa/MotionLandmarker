@@ -15,6 +15,8 @@ nonisolated enum VideoImporter {
         let frames: Int
         let overlayURL: URL
         let skippedVideoFrames: Int
+        /// 深度推定を使う設定だったのに使えなかったときの理由（深度なしで処理を続けた）
+        var depthNote: String?
     }
 
     enum ImportError: LocalizedError {
@@ -45,6 +47,17 @@ nonisolated enum VideoImporter {
         reader.startReading()
 
         let stem = videoURL.deletingPathExtension().lastPathComponent
+        // 深度推定を使う設定なら，カメラ映像のように間引かず毎フレームその場で推定させる（Python 版 importer と同じ）。
+        // 重みの読み込み（初回はダウンロード）を待つ。使えなければ深度なしで続け，理由を結果に残す
+        let depth = pipeline.currentDepthConfig
+        var depthNote: String?
+        if depth.on {
+            var sync = depth
+            sync.sync = true
+            let status = pipeline.setDepthAndWait(sync, timeout: 900)
+            if status?.isOn != true { depthNote = status?.error ?? "深度推定の準備が応答しません" }
+        }
+        defer { if depth.on { pipeline.setDepth(depth) } }   // カメラ映像用の設定に戻す
         let done = DispatchSemaphore(value: 0)
         pipeline.onProcessed = { done.signal() }
         defer { pipeline.onProcessed = nil }
@@ -78,7 +91,7 @@ nonisolated enum VideoImporter {
         if let error { throw error }
         guard let recorder else { throw ImportError.noFrames }
         return Result(stem: stem, frames: recorder.frameCount, overlayURL: recorder.overlayURL,
-                      skippedVideoFrames: recorder.skippedVideoFrames)
+                      skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote)
     }
 
     private final class ResultBox: @unchecked Sendable {

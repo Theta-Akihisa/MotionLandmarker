@@ -23,6 +23,8 @@ nonisolated struct MultiPersonOutput: Sendable {
     var metrics: [Int: [MetricKind: Double]] = [:]
     /// 複数人（重複）：正規化した全員の骨格の重ね合わせ（分割表示・非表示のときは nil）
     var overlay: PersonOverlay?
+    /// 人物番号 → カメラからの距離（m．深度推定を使ったときだけ．見出しに出す）
+    var distances: [Int: Double] = [:]
 }
 
 nonisolated final class LandmarkPipeline: @unchecked Sendable {
@@ -34,8 +36,17 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     /// 1 フレームの処理が終わるたびに呼ばれる（onFrame の後）。ファイル処理の同期用
     var onProcessed: (@Sendable () -> Void)?
+    /// 深度推定の設定にサイドカーが応答したとき（状態の表示用）
+    var onDepthStatus: (@Sendable (DepthStatus) -> Void)?
 
     private let queue = DispatchQueue(label: "landmark.pipeline")
+    /// 制御メッセージ（モード・深度推定）を 1 つずつ順に送るためのキュー。前の応答を待ってから次を送る
+    private let controlQueue = DispatchQueue(label: "landmark.control")
+    /// 深度推定の設定の応答を待つ側（動画の処理）
+    private let depthReplyLock = NSLock()
+    private var depthReplyWaiter: (DispatchSemaphore, DepthStatusBox)?
+    /// 画面で選んだ深度推定の設定（動画の処理の後に戻す）
+    private var depthConfig = DepthConfig()
     private let client: LandmarkerClient
     private var recorder: LandmarkRecorder?
     /// サイドカーへ送った時刻（単調増加）→ (元画像, 元のタイムスタンプ)
@@ -68,6 +79,7 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     init(client: LandmarkerClient) {
         self.client = client
         client.onResult = { [weak self] frame in self?.handleResult(frame) }
+        client.onDepth = { [weak self] status in self?.handleDepthReply(status) }
     }
 
     func setDrawOptions(_ o: DrawOptions) { queue.async { self.drawOptions = o } }
@@ -152,7 +164,10 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             }
             let metrics = MotionMetrics.compute(frame, previous: previousFrame)
             previousFrame = frame
-            let people = personMode == 2 ? numberPeople(&frame, background: background, size: size) : MultiPersonOutput()
+            var people = personMode == 2 ? numberPeople(&frame, background: background, size: size) : MultiPersonOutput()
+            if personMode == 2 {
+                for p in frame.allPeople { if let s = p.slot, let d = p.distanceM { people.distances[s] = d } }
+            }
             recorder?.append(frame, background: background, metrics: metrics)
             onFrame?(image, frame, metrics, people, recorder?.frameCount ?? 0)
             onProcessed?()
@@ -218,10 +233,8 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// 人数モード（サイドカーのモード）を切り替える（1: 1 人，2: 複数人）。推論が空くのを待ってから送る。
     /// 完了は client.onMode で通知される
     func setPersonMode(_ mode: Int) {
-        DispatchQueue.global().async { [self] in
-            waitUntilIdle()
-            var tries = 0
-            while !client.sendControl(mode: mode), tries < 200 { usleep(5000); tries += 1 }
+        controlQueue.async { [self] in
+            sendControlWhenIdle { client.sendControl(mode: mode) }
             queue.async {
                 self.previousFrame = nil
                 self.personMode = mode
@@ -230,10 +243,63 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         }
     }
 
+    /// 深度推定の設定（画面のチェック）をサイドカーへ送る。応答は onDepthStatus で通知される
+    func setDepth(_ config: DepthConfig) {
+        controlQueue.async { [self] in
+            queue.sync { depthConfig = config }
+            sendControlWhenIdle { client.sendControl(depth: config) }
+        }
+    }
+
+    /// 画面で選んでいる深度推定の設定
+    var currentDepthConfig: DepthConfig { queue.sync { depthConfig } }
+
+    /// 深度推定の設定を送り，応答を待って返す（動画の処理用．画面の設定は変えない）。
+    /// 同期の設定では重みの読み込み（初回はダウンロード）を待つので，timeout は長めにする。応答が無ければ nil
+    func setDepthAndWait(_ config: DepthConfig, timeout: TimeInterval) -> DepthStatus? {
+        let done = DispatchSemaphore(value: 0)
+        let box = DepthStatusBox()
+        depthReplyLock.lock(); depthReplyWaiter = (done, box); depthReplyLock.unlock()
+        controlQueue.async { [self] in
+            if !sendControlWhenIdle({ client.sendControl(depth: config) }) { done.signal() }
+        }
+        let ok = done.wait(timeout: .now() + timeout) == .success
+        depthReplyLock.lock(); depthReplyWaiter = nil; depthReplyLock.unlock()
+        return ok ? box.get() : nil
+    }
+
+    private func handleDepthReply(_ status: DepthStatus) {
+        depthReplyLock.lock()
+        let waiter = depthReplyWaiter
+        depthReplyWaiter = nil
+        depthReplyLock.unlock()
+        if let (sem, box) = waiter { box.set(status); sem.signal() }
+        onDepthStatus?(status)
+    }
+
+    /// 推論が空くのを待って制御メッセージを送る（controlQueue 上で呼ぶ）。送れたら true。
+    /// 前の制御メッセージ（モデルの読み込みで数秒〜数十秒）の応答を待つので，サイドカーが動いている間は諦めない
+    @discardableResult
+    private func sendControlWhenIdle(_ send: () -> Bool) -> Bool {
+        while client.isRunning {
+            waitUntilIdle()
+            if send() { return true }
+            usleep(5000)
+        }
+        return false
+    }
+
     /// サイドカーが空くまで待つ（ファイル入力の検証用）
     func waitUntilIdle() {
         while client.isReady && client.isBusy { usleep(1000) }
     }
+}
+
+nonisolated private final class DepthStatusBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: DepthStatus?
+    func set(_ v: DepthStatus) { lock.lock(); value = v; lock.unlock() }
+    func get() -> DepthStatus? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
 nonisolated enum FrameEncoder {

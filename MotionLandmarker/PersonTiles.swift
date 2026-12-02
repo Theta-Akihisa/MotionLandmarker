@@ -225,6 +225,8 @@ nonisolated struct PeopleTrack: Sendable {
     var normalized: [[Int: NormPerson]] = []
     /// 動画の幅 / 高さ（正規化に使った値）
     var aspect: Double = 16.0 / 9.0
+    /// 各フレームの人物番号 → カメラからの距離（m．深度推定を使った録画の "distance_m"．無ければ空）
+    var distances: [[Int: Double]] = []
 
     var slots: [Int] { timelines.keys.sorted() }
     var firstTimestamp: Int { timestamps.first ?? 0 }
@@ -262,11 +264,13 @@ nonisolated struct PeopleTrack: Sendable {
         var hold = PersonHold()
         var hasBoxes = false
         var normalized: [[Int: NormPerson]] = []
+        var distances: [[Int: Double]] = []
         for (i, row) in rows.enumerated() {
             let ts = (row["timestamp_ms"] as? NSNumber)?.intValue ?? (timestamps.last ?? 0)
             timestamps.append(ts)
             var present: [(slot: Int, bbox: CGRect)] = []
             var norms: [Int: NormPerson] = [:]
+            var dists: [Int: Double] = [:]
             for person in row["people"] as? [[String: Any]] ?? [] {
                 guard let slot = (person["slot"] as? NSNumber)?.intValue, slot >= 1,
                       let bbox = LandmarkFrame.parseBox(person["bbox"]),
@@ -280,6 +284,7 @@ nonisolated struct PeopleTrack: Sendable {
                 f.leftHand = points(person["left"])
                 f.rightHand = points(person["right"])
                 f.slot = slot
+                dists[slot] = LandmarkFrame.parseNumber(person["distance_m"])
                 if let n = PoseNormalizer.normalize(f, aspect: aspect) { norms[slot] = n.compacted() }
                 let m = MotionMetrics.compute(f, previous: previous[slot], aspect: aspect)
                 previous[slot] = f
@@ -299,29 +304,28 @@ nonisolated struct PeopleTrack: Sendable {
             }
             boxes.append(hold.update(present, timestampMs: ts))
             normalized.append(norms)
+            distances.append(dists)
         }
         guard hasBoxes else { return nil }
         let timelines = values.mapValues { PlaybackTimeline(timestamps: timestamps, values: $0) }
         return PeopleTrack(timestamps: timestamps, boxes: boxes, timelines: timelines,
-                           normalized: normalized, aspect: aspect)
+                           normalized: normalized, aspect: aspect, distances: distances)
     }
 
     /// 動画の再生位置（秒）に対応するフレームの番号。動画の 0 秒は先頭フレームの timestamp_ms
     func index(atVideoTime seconds: Double) -> Int? {
-        guard !timestamps.isEmpty else { return nil }
-        let ms = firstTimestamp + Int((seconds * 1000).rounded())
-        // timestamps は単調増加：ms 以下で最後のフレームを二分探索
-        var lo = 0, hi = timestamps.count
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if timestamps[mid] <= ms { lo = mid + 1 } else { hi = mid }
-        }
-        return max(0, lo - 1)
+        FrameIndex.at(videoSeconds: seconds, timestamps: timestamps)
     }
 
     /// 動画の再生位置（秒）に対応するフレームの枠
     func boxes(atVideoTime seconds: Double) -> [PersonBox] {
         index(atVideoTime: seconds).map { boxes[$0] } ?? []
+    }
+
+    /// 動画の再生位置（秒）に対応するフレームの人物番号 → 距離（m．深度推定を使った録画だけ）
+    func distances(atVideoTime seconds: Double) -> [Int: Double] {
+        guard let i = index(atVideoTime: seconds), i < distances.count else { return [:] }
+        return distances[i]
     }
 
     /// 動画の再生位置（秒）に対応するフレームの正規化した骨格（人物番号 → 骨格）

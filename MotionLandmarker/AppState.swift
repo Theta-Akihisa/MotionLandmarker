@@ -51,13 +51,129 @@ final class AppState {
             // 人物番号は追跡 ID ごとに振り直されるので，表示と人物ごとの履歴を捨てる
             livePeople = MultiPersonOutput()
             resetSlotHistories()
+            liveDepthPreview = nil
             guard let pipeline else { return }
             isSwitchingPersonMode = true
             pipeline.setPersonMode(personMode.sidecarMode)
+            updateDepthPreviewRequest()     // 深度の画像は 1 人モードだけ（モードの切り替えの後に送られる）
         }
     }
     /// モード切り替え中（モデルの読み込み中）
     var isSwitchingPersonMode = false
+
+    // MARK: 深度推定（任意・研究用．DepthAssist.swift）
+
+    /// 深度推定を使えない理由（環境変数 ML_DEPTH=off か UserDefaults の depthDisabled）。nil なら使える。起動時に決める
+    let depthDisabledReason: String? = DepthPolicy.currentDisabledReason
+    /// 「深度（研究用）」のチェック（既定はオフ．次回起動時も保持する）。禁止されていれば常にオフ
+    var depthEnabled: Bool = DepthPolicy.currentDisabledReason == nil
+        && UserDefaults.standard.bool(forKey: DepthPolicy.enabledDefaultsKey) {
+        didSet {
+            guard oldValue != depthEnabled else { return }
+            UserDefaults.standard.set(depthEnabled, forKey: DepthPolicy.enabledDefaultsKey)
+            applyDepth()
+        }
+    }
+    /// 深度推定の依存関係（depth_pro_2）を入れている最中
+    var isInstallingDepth = false
+    /// サイドカーが返した深度推定の状態（使っていなければ nil）
+    var depthStatus: DepthStatus?
+    /// 依存関係を入れられなかったときなど，サイドカーに届く前の失敗
+    var depthFailure: String?
+    /// 1 人モードのライブ：直近のフレームの距離と肩幅（m）
+    var liveDepth: (distance: Double?, shoulder: Double?) = (nil, nil)
+    /// 再生中の 1 人モードの録画の距離と肩幅（{stem}_depth.json があるときだけ）
+    var playbackDepth: DepthTrack?
+    /// 1 人モードのライブ：最後に受け取った深度の画像（サイドカーは新しい深度マップができたときだけ送る）
+    var liveDepthPreview: DepthPreview?
+    @ObservationIgnored private var sidecarUV: URL?
+    @ObservationIgnored private var sidecarProject: URL?
+
+    /// 状態表示に足す深度推定の状態（使っていなければ空）
+    var depthStatusText: String {
+        guard depthEnabled else { return "" }
+        if isInstallingDepth { return "深度：依存関係を入れています" }
+        if depthFailure != nil { return "深度：使えません" }
+        return depthStatus?.label ?? "深度：準備中"
+    }
+    /// 深度推定が使えないときの理由（状態表示のヘルプ）
+    var depthStatusDetail: String? { depthFailure ?? depthStatus?.error }
+
+    /// 1 人モードの映像の隅のバッジ（ライブは直近のフレーム，再生は {stem}_depth.json）
+    var depthBadge: String? {
+        if playbackURL != nil {
+            guard playbackPeople == nil, let t = playbackDepth else { return nil }
+            let v = t.value(atVideoTime: playbackSeconds)
+            return DepthText.badge(distance: v.distance, shoulder: v.shoulder)
+        }
+        guard personMode == .single, depthEnabled, liveStyle != .hidden else { return nil }
+        return DepthText.badge(distance: liveDepth.distance, shoulder: liveDepth.shoulder)
+    }
+
+    /// 映像エリアを 2 マス（左にプレビュー映像，右に深度の画像）にするか：1 人モードのライブ（動画の処理中を含む）で，
+    /// 深度推定がオンで使えるとき（依存関係を入れている最中・読み込み中は「深度を推定中…」を出す）。
+    /// 録画の再生中は深度マップが無いので出さない
+    var showsDepthPreview: Bool {
+        guard playbackURL == nil, personMode == .single, liveStyle != .hidden,
+              depthEnabled, depthDisabledReason == nil, depthFailure == nil else { return false }
+        guard let s = depthStatus else { return true }      // 応答待ち・依存関係を入れている最中
+        return s.state == .loading || s.state == .ready
+    }
+
+    /// 画面の設定から決まるカメラ映像用の深度推定の設定（1 人モードの塗りつぶしは効果を検証中なので UserDefaults だけで切り替える）。
+    /// 深度の画像は 1 人モードのライブで映像を出しているときだけ求める（サイドカーも複数人モードでは作らない）
+    private func currentDepthConfig() -> DepthConfig {
+        let on = depthEnabled && depthDisabledReason == nil
+        // 1 人モードの本人より奥の塗りつぶし（singleMask）は使わない（サイドカーでも呼び出しをコメントアウトしている）。
+        // 試すときは次の行のコメントを外し，サイドカー landmarker.py の SingleDetector.detect のコメントも外す
+        return DepthConfig(on: on, sync: false,
+                           // singleMask: UserDefaults.standard.bool(forKey: DepthPolicy.singleMaskDefaultsKey),
+                           preview: on && personMode == .single && playbackURL == nil && liveStyle != .hidden)
+    }
+
+    /// 深度の画像が要るかどうかが変わったとき（人数モード，再生，映像の非表示）に，深度推定の設定を送り直す。
+    /// 深度推定を使っていなければ何もしない（依存関係を入れている最中なら，終わったときに今の設定で送られる）
+    private func updateDepthPreviewRequest() {
+        // 動画の処理中は同期の設定を送っているので触らない（終わったら finishImport から送り直す）
+        guard let pipeline, !isInstallingDepth, !isImporting, depthFailure == nil else { return }
+        let config = currentDepthConfig()
+        guard config.on else { return }
+        pipeline.setDepth(config)
+    }
+
+    /// 深度推定の設定をサイドカーへ送る（チェックの切り替え，サイドカーの起動・再起動のとき）。
+    /// 依存関係が入っていなければ先に uv sync --extra depth を行う（初回だけ．数十秒）
+    private func applyDepth() {
+        // 依存関係を入れている最中なら，終わったときに今のチェックの状態で送る（下の Task）
+        guard !isInstallingDepth else { return }
+        liveDepth = (nil, nil)
+        liveDepthPreview = nil
+        depthFailure = nil
+        guard let pipeline, let uv = sidecarUV, let project = sidecarProject else { return }
+        let config = currentDepthConfig()
+        guard config.on else {
+            depthStatus = nil
+            pipeline.setDepth(config)
+            return
+        }
+        if SidecarBootstrap.hasDepthExtra(project: project) {
+            pipeline.setDepth(config)
+            return
+        }
+        isInstallingDepth = true
+        Task.detached { [self] in
+            let result = Result { try SidecarBootstrap.sync(uv: uv, project: project, withDepth: true) }
+            await MainActor.run {
+                self.isInstallingDepth = false
+                guard self.pipeline === pipeline, self.depthEnabled else { return }
+                if case .failure(let e) = result {
+                    self.depthFailure = "深度推定の依存関係を入れられません: \(e.localizedDescription)"
+                    return
+                }
+                pipeline.setDepth(self.currentDepthConfig())   // 入れている間に変わった設定も反映して送る
+            }
+        }
+    }
 
     /// ライブ表示の見せ方（生映像 / skeleton / overlay / 非表示）。次回起動時も保持する
     var liveStyle: LiveStyle = LiveStyle(rawValue: UserDefaults.standard.string(forKey: "liveStyle") ?? "") ?? .overlay {
@@ -65,6 +181,7 @@ final class AppState {
             UserDefaults.standard.set(liveStyle.rawValue, forKey: "liveStyle")
             pipeline?.setLiveStyle(liveStyle)
             if liveStyle == .hidden { displayImage = nil }
+            if (oldValue == .hidden) != (liveStyle == .hidden) { updateDepthPreviewRequest() }
         }
     }
     /// 波形の表示モード（上半身 / 手腕）。次回起動時も保持する。
@@ -128,7 +245,10 @@ final class AppState {
     var lastOutputRoot: URL?
     /// 映像エリアで再生中の動画。nil ならカメラ映像を表示する。
     var playbackURL: URL? {
-        didSet { setUpPlayback() }
+        didSet {
+            setUpPlayback()
+            if (oldValue == nil) != (playbackURL == nil) { updateDepthPreviewRequest() }
+        }
     }
     /// 再生用プレイヤー（playbackURL に対応）
     @ObservationIgnored private(set) var player: AVPlayer?
@@ -149,6 +269,8 @@ final class AppState {
     /// 再生のタイル表示用：動画から取り出した現在のフレームと，その時刻の人物の枠・タイル
     var playbackFrame: CGImage?
     var playbackBoxes: [PersonBox] = []
+    /// 再生のタイル表示用：その時刻の人物番号 → 距離（m．深度推定を使った録画だけ）
+    var playbackDistances: [Int: Double] = [:]
     var playbackTiles: [Int: CGImage] = [:]
     /// 再生の複数人（重複）表示用：現在のフレームの重ね合わせ
     var playbackOverlay: PersonOverlay?
@@ -169,13 +291,15 @@ final class AppState {
     /// タイル表示の材料（全体映像，人物の枠，人物タイル，重ね合わせ）。nil なら従来の 1 枚表示。
     /// 複数人モードのライブ，または人物番号付きの録画の再生（映像の種類が非表示でないとき）。
     /// 複数人（重複）では人物タイルの代わりに重ね合わせ（overlay）を使う
-    var tileSource: (frame: CGImage, boxes: [PersonBox], tiles: [Int: CGImage], overlay: PersonOverlay?)? {
+    var tileSource: (frame: CGImage, boxes: [PersonBox], tiles: [Int: CGImage], overlay: PersonOverlay?,
+                     distances: [Int: Double])? {
         if playbackURL != nil {
             guard playbackPeople != nil, playbackVariant != .hidden, let f = playbackFrame else { return nil }
-            return (f, playbackBoxes, playbackTiles, personMode == .overlay ? playbackOverlay : nil)
+            return (f, playbackBoxes, playbackTiles, personMode == .overlay ? playbackOverlay : nil, playbackDistances)
         }
         guard personMode.isMulti, liveStyle != .hidden, let img = displayImage else { return nil }
-        return (img, livePeople.boxes, livePeople.tiles, personMode == .overlay ? livePeople.overlay : nil)
+        return (img, livePeople.boxes, livePeople.tiles, personMode == .overlay ? livePeople.overlay : nil,
+                depthEnabled ? livePeople.distances : [:])
     }
     /// 動画の再生位置（秒）
     var playbackSeconds: Double = 0
@@ -263,6 +387,7 @@ final class AppState {
         player = nil
         playbackTimeline = nil
         playbackPeople = nil
+        playbackDepth = nil
         detachVideoOutput()
         playbackSeconds = 0
         guard let url = playbackURL else { return }
@@ -302,7 +427,10 @@ final class AppState {
         let aspect = Double(playbackAspect)
         Task.detached { [url] in
             let t = PlaybackTimeline.load(forVideo: url)
-            await MainActor.run { if self.playbackURL == url { self.playbackTimeline = t } }
+            let depth = DepthTrack.load(forVideo: url)   // 1 人モードで深度推定を使った録画だけ
+            await MainActor.run {
+                if self.playbackURL == url { self.playbackTimeline = t; self.playbackDepth = depth }
+            }
             // 複数人モードの録画なら人物ごとの枠と指標も読む（people.json は大きいことがあるので別スレッドで）。
             // 人物ごとの指標と重ね合わせは動画の縦横比で正規化する
             let people = PeopleTrack.load(forVideo: url, aspect: aspect)
@@ -345,6 +473,7 @@ final class AppState {
         videoOutput = nil
         playbackFrame = nil
         playbackBoxes = []
+        playbackDistances = [:]
         playbackTiles = [:]
         playbackOverlay = nil
     }
@@ -363,6 +492,7 @@ final class AppState {
             playbackFrame = image
             playbackFrameSeconds = seconds
             playbackBoxes = people.boxes(atVideoTime: seconds)
+            playbackDistances = people.distances(atVideoTime: seconds)
         } else if !videoOutputNeedsRefresh || playbackFrame == nil {
             return
         }
@@ -446,13 +576,36 @@ final class AppState {
         refreshLastRecording()
         camera.start()
         sidecarState = .preparing("サイドカーを準備中…")
+        depthFailure = nil
+        depthStatus = nil
+        let wantsDepth = depthEnabled
         Task.detached { [self] in
             do {
                 guard let uv = SidecarBootstrap.locateUV() else { throw SidecarError.uvNotFound }
                 let project = try SidecarBootstrap.prepareProject()
                 await MainActor.run { self.sidecarState = .preparing("Python 依存関係を同期中（初回は数十秒）…") }
-                try SidecarBootstrap.sync(uv: uv, project: project)
-                await MainActor.run { self.launch(uv: uv, project: project) }
+                // 深度推定の依存関係は，チェックがオンか一度入れたときだけ同期する（uv sync は指定しない extra を取り除く）。
+                // 禁止中は付けずに同期するので環境から外れる。そのときは印を残し，禁止を解除した次の起動で入れ直す。
+                // 入れられなければ（オフライン・Git が無いなど）深度推定なしで起動する
+                let defaults = UserDefaults.standard
+                let disabled = DepthPolicy.currentDisabledReason != nil
+                let hadDepth = SidecarBootstrap.hasDepthExtra(project: project)
+                let reinstall = !disabled && defaults.bool(forKey: DepthPolicy.reinstallDefaultsKey)
+                let withDepth = !disabled && (wantsDepth || hadDepth || reinstall)
+                var depthError: String?
+                do {
+                    try SidecarBootstrap.sync(uv: uv, project: project, withDepth: withDepth)
+                    if withDepth { defaults.removeObject(forKey: DepthPolicy.reinstallDefaultsKey) }
+                } catch where withDepth {
+                    depthError = "深度推定の依存関係を入れられません: \(error.localizedDescription)"
+                    try SidecarBootstrap.sync(uv: uv, project: project)
+                }
+                if disabled && hadDepth { defaults.set(true, forKey: DepthPolicy.reinstallDefaultsKey) }
+                let failure = depthError
+                await MainActor.run {
+                    self.launch(uv: uv, project: project)
+                    if let failure { self.depthFailure = failure }
+                }
             } catch {
                 await MainActor.run { self.sidecarState = .failed(error.localizedDescription) }
             }
@@ -483,6 +636,9 @@ final class AppState {
     }
 
     private func launch(uv: URL, project: URL) {
+        sidecarUV = uv
+        sidecarProject = project
+        liveDepthPreview = nil
         let client = LandmarkerClient()
         let pipeline = LandmarkPipeline(client: client)
         pipeline.setDrawOptions(drawOptions)
@@ -498,7 +654,13 @@ final class AppState {
                     self.isSwitchingPersonMode = true
                     pipeline.setPersonMode(self.personMode.sidecarMode)
                 }
+                // 深度推定はモードの切り替えの後に送る（制御メッセージは順に 1 つずつ送られる）。
+                // 再起動したサイドカーは深度推定オフで起動するので，毎回送り直す
+                if self.depthEnabled, self.depthFailure == nil { self.applyDepth() }
             }
+        }
+        pipeline.onDepthStatus = { status in
+            Task { @MainActor in self.depthStatus = status.isOn || status.error != nil ? status : nil }
         }
         client.onMode = { m in
             Task { @MainActor in
@@ -513,8 +675,17 @@ final class AppState {
                 self.sidecarState = .failed("推論プロセスが終了しました (code \(code))．「ログ」で詳細を表示")
             }
         }
-        pipeline.onFrame = { image, _, metrics, people, recorded in
-            Task { @MainActor in self.receive(image: image, metrics: metrics, people: people, recorded: recorded) }
+        pipeline.onFrame = { image, frame, metrics, people, recorded in
+            let depth = (frame.distanceM, frame.shoulderM, frame.depthStatus, frame.depthPreview)
+            Task { @MainActor in
+                self.receive(image: image, metrics: metrics, people: people, recorded: recorded)
+                if self.depthEnabled, let status = depth.2 {
+                    self.depthStatus = status
+                    self.liveDepth = (depth.0, depth.1)
+                    // 深度の画像は新しい深度マップができたフレームにだけ付く（無いフレームでは前の画像を出し続ける）
+                    if let preview = depth.3, self.personMode == .single { self.liveDepthPreview = preview }
+                }
+            }
         }
         camera.onFrame = { pb, ms in pipeline.handleCameraFrame(pb, ms) }
         do {
@@ -640,8 +811,9 @@ final class AppState {
         panel.prompt = "処理"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        playbackURL = nil
+        // 先に処理中にする（再生をやめたときに深度推定の設定を送り直して，処理の同期の設定の応答と取り違えないように）
         isImporting = true
+        playbackURL = nil
         importCancel.reset()
         importName = url.lastPathComponent
         importProgress = (0, 0)
@@ -701,6 +873,7 @@ final class AppState {
         case .success(let r):
             var msg = "\(importName) を処理しました（\(r.frames) フレーム）→ \(outputRoot.path)"
             if r.skippedVideoFrames > 0 { msg += "（動画に書けなかったフレーム \(r.skippedVideoFrames)）" }
+            if let note = r.depthNote { msg += "（深度推定は使えませんでした: \(note)）" }
             statusMessage = msg
             lastOverlayURL = r.overlayURL
             lastOutputRoot = outputRoot
@@ -710,6 +883,7 @@ final class AppState {
             if case .failed = sidecarState { msg += "（推論プロセスが終了しました．上部の「ログ」で詳細を確認）" }
             statusMessage = msg
             refreshLastRecording()
+            updateDepthPreviewRequest()     // 処理中に変わった見せ方を深度の画像の要否に反映する
         }
     }
 

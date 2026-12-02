@@ -35,6 +35,13 @@ nonisolated struct LandmarkFrame: Sendable {
     var bbox: CGRect?
     /// 複数人モード：画面に出す人物番号（1 始まり）。LandmarkPipeline が PersonSlotAssigner で割り当てる
     var slot: Int?
+    /// 深度推定を使ったときだけ（全モード）：カメラから両肩の中点までの奥行きと肩幅（m）。値が無ければ nil
+    var distanceM: Double?
+    var shoulderM: Double?
+    /// 深度推定を使っているときだけ：サイドカーの深度推定の状態（最上位のフレームだけ）
+    var depthStatus: DepthStatus?
+    /// 1 人モードで深度の画像を求めたときだけ：新しい深度マップができたフレームの深度の画像（最上位のフレームだけ．録画には書かない）
+    var depthPreview: DepthPreview?
 
     static let poseCount = 33
     static let faceCount = 478
@@ -63,6 +70,10 @@ nonisolated struct LandmarkFrame: Sendable {
         rightHand = Self.parse(obj["rh"])
         trackID = obj["id"] as? Int
         bbox = Self.parseBox(obj["bbox"])
+        distanceM = Self.parseNumber(obj["distance_m"])
+        shoulderM = Self.parseNumber(obj["shoulder_m"])
+        depthStatus = DepthStatus(json: obj["depth"])
+        depthPreview = DepthPreview(json: obj)
         if let people = obj["people"] as? [[String: Any]] {
             others = people.map { LandmarkFrame(timestampMs: t, dict: $0) }
         }
@@ -77,6 +88,14 @@ nonisolated struct LandmarkFrame: Sendable {
         rightHand = Self.parse(obj["rh"])
         trackID = obj["id"] as? Int
         bbox = Self.parseBox(obj["bbox"])
+        distanceM = Self.parseNumber(obj["distance_m"])
+        shoulderM = Self.parseNumber(obj["shoulder_m"])
+    }
+
+    /// 有限の数値（無い・数値でなければ nil）
+    static func parseNumber(_ value: Any?) -> Double? {
+        guard let v = (value as? NSNumber)?.doubleValue, v.isFinite else { return nil }
+        return v
     }
 
     /// 中央の人物（検出されていれば）と他の人物をまとめて返す

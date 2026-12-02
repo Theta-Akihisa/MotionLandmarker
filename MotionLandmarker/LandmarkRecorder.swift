@@ -10,6 +10,9 @@
 //      正規化 0〜1）と "slot": 人物番号（1 始まり．フレームをまたいで同じ人は同じ番号）と
 //      "world": pose のワールド座標（33 点の x, y, z．メートル．腰の中点が原点．正規化に使う）を持つ（Python 版と共通）．
 //      番号の無い古い録画には無く，再生時は従来の 1 枚表示になる．world の無い録画は画像座標で代用して正規化する．
+//      深度推定を使ったときだけ "distance_m" / "shoulder_m"（カメラから両肩の中点までの奥行きと肩幅．m．Python 版と共通）．
+//    results_data/json/{stem}/{stem}_depth.json   （1 人モードで深度推定を使ったときだけ．DepthJSON）
+//      [{"frame": i, "timestamp_ms": t, "distance_m": 2.31, "shoulder_m": 0.41}, ...]（値が無いフレームはキーを省く）
 //  複数人モードでも face / hand / pose の CSV / JSON は中央の人物だけ（1 人モードと同じ形式）．
 //    results_data/json/{stem}/{stem}_{face,hand,pose}.json
 //    results_data/video_raw/{stem}_raw.mp4          （生映像）
@@ -40,6 +43,9 @@ nonisolated final class LandmarkRecorder {
     private var jsonHand: [[String: Any]] = []
     private var jsonPose: [[String: Any]] = []
     private var jsonPeople: [[String: Any]] = []
+    private var jsonDepth: [[String: Any]] = []
+    /// 録画中に一度でも深度推定を使ったか（1 人モードの depth.json を書くか）
+    private(set) var depthUsed = false
     /// 複数人モードで録画しているか（people.json を書く）
     let multiPerson: Bool
     private(set) var frameCount = 0
@@ -86,6 +92,10 @@ nonisolated final class LandmarkRecorder {
                             face: &jsonFace, hand: &jsonHand, pose: &jsonPose)
         if multiPerson {
             LandmarkJSON.appendPeople(frameIndex: frameCount, frame: frame, into: &jsonPeople)
+        } else {
+            if frame.depthStatus?.isOn == true { depthUsed = true }
+            jsonDepth.append(DepthJSON.row(frameIndex: frameCount, timestampMs: frame.timestampMs,
+                                           distance: frame.distanceM, shoulder: frame.shoulderM))
         }
         frameCount += 1
     }
@@ -99,6 +109,13 @@ nonisolated final class LandmarkRecorder {
             try LandmarkJSON.write(jsonPose, to: jsonDirectory.appendingPathComponent("\(stem)_pose.json"))
             if multiPerson {
                 try LandmarkJSON.write(jsonPeople, to: jsonDirectory.appendingPathComponent("\(stem)_people.json"))
+            }
+            let depthURL = jsonDirectory.appendingPathComponent(DepthJSON.fileName(stem: stem))
+            if !multiPerson && depthUsed {
+                try LandmarkJSON.write(jsonDepth, to: depthURL)
+            } else {
+                // 同じ名前で深度なしに処理し直したとき，古い距離を再生しないように消す（Python 版と同じ）
+                try? FileManager.default.removeItem(at: depthURL)
             }
         } catch {
             completion(error); return
@@ -305,6 +322,9 @@ nonisolated enum LandmarkJSON {
                 if f.poseWorld.count == LandmarkFrame.poseCount {
                     d["world"] = xyz(f.poseWorld, count: LandmarkFrame.poseCount)
                 }
+                // 深度推定を使ったときだけ（4 桁に丸める．Python 版と同じ）
+                if let v = DepthText.rounded(f.distanceM) { d["distance_m"] = v }
+                if let v = DepthText.rounded(f.shoulderM) { d["shoulder_m"] = v }
             }
             return d
         }

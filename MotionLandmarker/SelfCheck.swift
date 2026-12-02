@@ -10,6 +10,9 @@
 //  人物番号の割り当て，people.json の読み込みと古い形式へのフォールバック）だけを確かめる。
 //  `--selftest --normalize-fixture <fixtures/normalize_cases.json>` を付けると，複数人モードの正規化（PoseNormalizer）と
 //  人物ごとの指標が Python 版（scripts/make_normalize_fixture.py が書く期待値）と許容誤差内で一致するかも確かめる。
+//  深度推定の Swift 側の計算（禁止スイッチ・記録の読み書き・表示の文言）も確かめる。塗りつぶしと胸の平面はサイドカー側で
+//  `uv run python depth_assist.py --selftest`（landmarker/ で．depth_pro_2 は不要）。
+//  `--import` は環境変数 ML_IMPORT_DEPTH=1 で深度推定を使って処理する（ML_PERSON_MODE=2 で複数人）。
 //
 
 import AVFoundation
@@ -215,6 +218,7 @@ nonisolated enum SelfCheck {
               && wristX.title(normalized: true) == "手首 x [肩幅]", "正規化した指標のグラフは縦軸範囲と見出しを切り替える")
 
         if let fixturePath { checkNormalizeFixture(fixturePath, check) }
+        checkDepth(check)
 
         print(failures == 0 ? "all logic checks passed" : "\(failures) check(s) failed")
         return failures == 0 ? 0 : 1
@@ -222,6 +226,152 @@ nonisolated enum SelfCheck {
 
     /// 正規化（PoseNormalizer）と人物ごとの指標を Python 版の結果（scripts/make_normalize_fixture.py が書く
     /// fixtures/normalize_cases.json）と照合する。各ケースは連続したフレームで，速度は直前のケースの同じ番号の人物との差
+    /// 深度推定の Swift 側の純粋な計算：禁止スイッチ，制御メッセージの値，サイドカーの応答の読み込み，記録の読み書き，表示の文言。
+    /// 塗りつぶし（マスク）と胸の平面はサイドカーで計算するので，landmarker/depth_assist.py --selftest で確かめる。
+    /// UserDefaults は読み書きしない（禁止スイッチは値を渡して確かめる）
+    private static func checkDepth(_ check: (Bool, String) -> Void) {
+        // 禁止スイッチ
+        for v in ["off", "0", "false", "No", " OFF "] {
+            check(DepthPolicy.disabledReason(environment: ["ML_DEPTH": v], defaultsDisabled: false) != nil,
+                  "深度：ML_DEPTH=\(v) は禁止")
+        }
+        for v in ["", "on", "1"] {
+            check(DepthPolicy.disabledReason(environment: ["ML_DEPTH": v], defaultsDisabled: false) == nil,
+                  "深度：ML_DEPTH=\(v.isEmpty ? "(空)" : v) は禁止しない")
+        }
+        check(DepthPolicy.disabledReason(environment: [:], defaultsDisabled: false) == nil, "深度：既定では禁止しない")
+        check(DepthPolicy.disabledReason(environment: [:], defaultsDisabled: true)?.contains("depthDisabled") == true,
+              "深度：UserDefaults の depthDisabled で禁止")
+        let uv = URL(fileURLWithPath: "/tmp/uv")
+        check(SidecarBootstrap.environment(uv: uv, base: ["PATH": "/bin"], depthDisabled: true)["ML_DEPTH"] == "off",
+              "深度：禁止ならサイドカーに ML_DEPTH=off を渡す")
+        check(SidecarBootstrap.environment(uv: uv, base: ["PATH": "/bin"], depthDisabled: false)["ML_DEPTH"] == nil,
+              "深度：禁止していなければ ML_DEPTH を足さない")
+        // 制御メッセージの値（landmarker.py の DEPTH_CONTROL = 16 + bit0 使う / bit1 同期 / bit2 1 人モードの塗りつぶし）
+        check(DepthConfig().controlValue == 16 && DepthConfig(on: true).controlValue == 17
+              && DepthConfig(on: true, sync: true).controlValue == 19
+              && DepthConfig(on: true, sync: false, singleMask: true).controlValue == 21,
+              "深度：制御メッセージの値 16 / 17 / 19 / 21（モード 1 / 2 と重ならない）")
+        // bit3：1 人モードの深度の画像（16〜31 に収まる）
+        check(DepthConfig(on: true, preview: true).controlValue == 25
+              && DepthConfig(on: true, sync: true, singleMask: true, preview: true).controlValue == 31,
+              "深度：深度の画像を求める制御メッセージの値 25 / 31（bit3）")
+        // サイドカーの応答と結果の読み込み
+        let reply = DepthStatus(json: ["on": false, "error": "環境変数 ML_DEPTH=off で無効にされています"])
+        check(reply?.isOn == false && reply?.error != nil && reply?.label == "深度：使えません", "深度：使えない応答")
+        let ready = DepthStatus(json: ["on": true, "state": "ready", "ms": 163.4, "device": "mps:0"])
+        check(ready?.state == .ready && ready?.label == "深度 163 ms", "深度：状態の表示")
+        check(DepthStatus(json: ["on": true, "state": "loading"])?.label == "深度：準備中", "深度：読み込み中の表示")
+        let line = #"{"t":5,"pose":[],"pose_world":[],"face":[],"lh":[],"rh":[],"distance_m":2.3149,"shoulder_m":0.41,"#
+            + #""depth":{"on":true,"state":"ready","ms":120.5},"people":[{"pose":[],"id":3,"bbox":[0.1,0.1,0.2,0.5],"distance_m":3.25}]}"#
+        if let f = LandmarkFrame(jsonLine: Data(line.utf8)) {
+            check(f.distanceM == 2.3149 && f.shoulderM == 0.41 && f.depthStatus?.state == .ready,
+                  "深度：結果の distance_m / shoulder_m / depth を読む")
+            check(f.others.first?.distanceM == 3.25 && f.others.first?.shoulderM == nil && f.others.first?.depthStatus == nil,
+                  "深度：人物ごとの distance_m（無いキーは nil）")
+        } else {
+            check(false, "深度：結果の行を読めない")
+        }
+        if let f = LandmarkFrame(jsonLine: Data(#"{"t":6,"pose":[]}"#.utf8)) {
+            check(f.distanceM == nil && f.depthStatus == nil, "深度：深度推定を使っていない結果には値が無い")
+        }
+        // 1 人モードの記録（{stem}_depth.json）：値が無いフレームはキーを省き，4 桁に丸める
+        let r0 = DepthJSON.row(frameIndex: 0, timestampMs: 1000, distance: 2.314_96, shoulder: nil)
+        let r1 = DepthJSON.row(frameIndex: 1, timestampMs: 1033, distance: nil, shoulder: nil)
+        let r2 = DepthJSON.row(frameIndex: 2, timestampMs: 1066, distance: 2.4, shoulder: .nan)
+        check(r0["distance_m"] as? Double == 2.315 && r0["shoulder_m"] == nil && r0["frame"] as? Int == 0,
+              "深度：depth.json の行（4 桁に丸める，無い値のキーは省く）")
+        check(r1.keys.sorted() == ["frame", "timestamp_ms"] && r2["shoulder_m"] == nil, "深度：値が無い・有限でない値は書かない")
+        if let data = try? JSONSerialization.data(withJSONObject: [r0, r1, r2]), let t = DepthTrack.parse(data) {
+            check(t.value(atVideoTime: 0).distance == 2.315 && t.value(atVideoTime: 0.04).distance == nil
+                  && t.value(atVideoTime: 9).distance == 2.4, "深度：depth.json を再生位置で引く")
+        } else {
+            check(false, "深度：depth.json を読めない")
+        }
+        check(DepthTrack.parse(Data("[]".utf8)) == nil, "深度：空の depth.json は使わない")
+        // 複数人モードの記録（people.json の distance_m / shoulder_m）と再生
+        var p = LandmarkFrame.empty(timestampMs: 0)
+        p.pose = (0..<LandmarkFrame.poseCount).map { i in
+            Landmark(x: 0.5 + (i == 11 ? 0.03 : (i == 12 ? -0.03 : 0)), y: 0.4, z: 0)
+        }
+        p.slot = 1
+        p.bbox = CGRect(x: 0.4, y: 0.2, width: 0.2, height: 0.6)
+        p.distanceM = 3.141_59
+        p.shoulderM = 0.42
+        var rows: [[String: Any]] = []
+        LandmarkJSON.appendPeople(frameIndex: 0, frame: p, into: &rows)
+        var noDepth = p
+        noDepth.distanceM = nil
+        noDepth.shoulderM = nil
+        LandmarkJSON.appendPeople(frameIndex: 1, frame: noDepth, into: &rows)
+        rows[1]["timestamp_ms"] = 33
+        let q0 = (rows[0]["people"] as? [[String: Any]])?.first
+        let q1 = (rows[1]["people"] as? [[String: Any]])?.first
+        check(q0?["distance_m"] as? Double == 3.1416 && q0?["shoulder_m"] as? Double == 0.42 && q1?["distance_m"] == nil,
+              "深度：people.json に distance_m / shoulder_m を書く（使わなければ書かない）")
+        if let data = try? JSONSerialization.data(withJSONObject: rows), let t = PeopleTrack.parse(data) {
+            check(t.distances(atVideoTime: 0)[1] == 3.1416 && t.distances(atVideoTime: 0.04).isEmpty,
+                  "深度：people.json の距離を再生位置で引く")
+        } else {
+            check(false, "深度：people.json（距離付き）を読めない")
+        }
+        // 表示の文言
+        check(DepthText.badge(distance: 2.314, shoulder: 0.4129) == "距離 2.3 m・肩幅 0.41 m", "深度：1 人モードのバッジ")
+        check(DepthText.badge(distance: 2.314, shoulder: nil) == "距離 2.3 m" && DepthText.badge(distance: nil, shoulder: nil) == nil,
+              "深度：値が無ければバッジを出さない")
+        check("1人目" + DepthText.distanceSuffix(3.14) == "1人目  3.1 m" && DepthText.distanceSuffix(nil).isEmpty,
+              "深度：人物の見出しの距離")
+        checkDepthPreview(check)
+        // 依存関係が入っているかの判定（一時ディレクトリに .venv の形を作る）
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ml_depth_selftest_\(getpid())")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let site = tmp.appendingPathComponent(".venv/lib/python3.12/site-packages")
+        try? FileManager.default.createDirectory(at: site, withIntermediateDirectories: true)
+        let before = SidecarBootstrap.hasDepthExtra(project: tmp)
+        let pkg = site.appendingPathComponent("depth_pro_2")
+        try? FileManager.default.createDirectory(at: pkg, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: pkg.appendingPathComponent("__init__.py").path, contents: Data())
+        check(!before && SidecarBootstrap.hasDepthExtra(project: tmp), "深度：.venv に depth_pro_2 があるかの判定")
+    }
+
+    /// 1 人モードの深度の画像（"depth_preview"：JPEG の base64，"depth_range"：[近, 遠]）の読み込みと見出し
+    private static func checkDepthPreview(_ check: (Bool, String) -> Void) {
+        check(DepthText.previewTitle(near: 1.0, far: 6.2) == "深度（近 1.0 m・遠 6.2 m）"
+              && DepthText.previewTitle(near: 0.44, far: 3.36) == "深度（近 0.4 m・遠 3.4 m）",
+              "深度：深度の画像の見出し")
+        // 8×4 の画像を JPEG → base64 にして，サイドカーの結果の行と同じ形で読む
+        guard let ctx = CGContext(data: nil, width: 8, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            check(false, "深度：深度の画像のテスト用の画像を作れない"); return
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 4))
+        guard let src = ctx.makeImage(), let jpeg = FrameEncoder.jpeg(src, width: 8) else {
+            check(false, "深度：深度の画像のテスト用の JPEG を作れない"); return
+        }
+        let b64 = jpeg.base64EncodedString()
+        let line = #"{"t":7,"pose":[],"depth":{"on":true,"state":"ready","ms":50},"depth_preview":""# + b64
+            + #"","depth_range":[1.04,6.2]}"#
+        if let f = LandmarkFrame(jsonLine: Data(line.utf8)), let p = f.depthPreview {
+            check(p.image.width == 8 && p.image.height == 4 && p.near == 1.04 && p.far == 6.2
+                  && p.title == "深度（近 1.0 m・遠 6.2 m）", "深度：結果の depth_preview / depth_range を読む")
+        } else {
+            check(false, "深度：結果の depth_preview を読めない")
+        }
+        check(LandmarkFrame(jsonLine: Data(#"{"t":8,"pose":[],"depth":{"on":true,"state":"ready"}}"#.utf8))?.depthPreview == nil,
+              "深度：depth_preview の無いフレームには深度の画像が無い（前の画像を出し続ける）")
+        check(DepthPreview(json: ["depth_preview": "これは base64 ではない", "depth_range": [1.0, 2.0]]) == nil
+              && DepthPreview(json: ["depth_preview": Data("not a jpeg".utf8).base64EncodedString(), "depth_range": [1.0, 2.0]]) == nil,
+              "深度：base64 や JPEG として読めなければ使わない")
+        check(DepthPreview(json: ["depth_preview": b64]) == nil
+              && DepthPreview(json: ["depth_preview": b64, "depth_range": [1.0]]) == nil
+              && DepthPreview(json: ["depth_preview": b64, "depth_range": [3.0, 1.0]]) == nil
+              && DepthPreview(json: ["depth_preview": b64, "depth_range": [1.0, "x"]]) == nil,
+              "深度：depth_range が [近, 遠] の数値 2 つでなければ使わない")
+        check(DepthPreview.parseRange([0.5, 0.5])?.far == 0.5, "深度：近と遠が同じ範囲は受け付ける")
+    }
+
     private static func checkNormalizeFixture(_ path: String, _ check: (Bool, String) -> Void) {
         guard let data = FileManager.default.contents(atPath: path),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -449,10 +599,25 @@ nonisolated enum SelfCheck {
         client.onReady = { ready.signal() }
         client.onExit = { code, log in if code != 0 { print("sidecar exited \(code)\n\(log)") } }
         let pipeline = LandmarkPipeline(client: client)
+        // 環境変数 ML_IMPORT_DEPTH=1 で深度推定を使って処理する（アプリの「深度（研究用）」をオンにしたのと同じ．
+        // 依存関係が無ければ uv sync --extra depth で入れる）。1 人モードの塗りつぶし（ML_IMPORT_DEPTH_MASK=1）は使わない。
+        // アプリの設定（UserDefaults）は読み書きしない
+        let env = ProcessInfo.processInfo.environment
+        let useDepth = env["ML_IMPORT_DEPTH"] == "1"
         // アプリと同じ sync を先に行う（素の uv sync で壊れた cv2 もここで直る）
-        do { try SidecarBootstrap.sync(uv: uv, project: sidecar) } catch { print("sidecar sync failed: \(error)"); return 1 }
+        do {
+            try SidecarBootstrap.sync(uv: uv, project: sidecar,
+                                      withDepth: useDepth || SidecarBootstrap.hasDepthExtra(project: sidecar))
+        } catch { print("sidecar sync failed: \(error)"); return 1 }
         do { try client.start(uv: uv, project: sidecar) } catch { print("sidecar start failed: \(error)"); return 1 }
         guard ready.wait(timeout: .now() + 120) == .success else { print("sidecar did not become ready"); return 1 }
+        if useDepth {
+            // 画面のチェックと同じくカメラ映像用の設定にしておく（VideoImporter が処理の間だけ同期に切り替える）
+            let config = DepthConfig(on: true, sync: false)
+            // let config = DepthConfig(on: true, sync: false, singleMask: env["ML_IMPORT_DEPTH_MASK"] == "1")
+            pipeline.onDepthStatus = { s in print("depth status: \(s.state.rawValue) \(s.error ?? "")") }
+            pipeline.setDepth(config)
+        }
         // アプリ内と同じ条件にするため，環境変数 ML_FAKE_CAMERA に動画を指定すると
         // 別スレッドからカメラ相当のフレームを流し続ける（処理開始まで 1 秒流し，処理中は捨てられる）
         var fakeCameraRunning = true
@@ -487,7 +652,8 @@ nonisolated enum SelfCheck {
                                           multiPerson: multi,
                                           progress: { done, total in if done % 50 == 0 { print("\(done)/\(total)") } },
                                           isCancelled: { false })
-            print("imported stem=\(r.stem) frames=\(r.frames) skipped=\(r.skippedVideoFrames) overlay=\(r.overlayURL.path)")
+            print("imported stem=\(r.stem) frames=\(r.frames) skipped=\(r.skippedVideoFrames) overlay=\(r.overlayURL.path)"
+                  + (r.depthNote.map { " depth_note=\($0)" } ?? ""))
         } catch {
             print("import failed: \(error.localizedDescription)"); client.stop(); return 1
         }
@@ -515,8 +681,10 @@ nonisolated enum SelfCheck {
             stats.add(frame, recorded: recorded)
             done.signal()
         }
-        // アプリと同じ sync を先に行う（素の uv sync で壊れた cv2 もここで直る）
-        do { try SidecarBootstrap.sync(uv: uv, project: sidecar) } catch { print("sidecar sync failed: \(error)"); return 1 }
+        // アプリと同じ sync を先に行う（素の uv sync で壊れた cv2 もここで直る．深度推定の依存関係は入っていれば残す）
+        do {
+            try SidecarBootstrap.sync(uv: uv, project: sidecar, withDepth: SidecarBootstrap.hasDepthExtra(project: sidecar))
+        } catch { print("sidecar sync failed: \(error)"); return 1 }
         do { try client.start(uv: uv, project: sidecar) } catch { print("sidecar start failed: \(error)"); return 1 }
         guard ready.wait(timeout: .now() + 120) == .success else { print("sidecar did not become ready"); return 1 }
 

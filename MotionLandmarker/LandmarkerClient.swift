@@ -4,7 +4,8 @@
 //
 //  Python (uv) で動く MediaPipe Holistic サイドカーの起動と通信。
 //  stdin: [uint32 BE len][uint64 BE timestamp_ms][JPEG]
-//  stdout: 1 行 1 JSON
+//         len = 0 は制御メッセージ（timestamp の値：1 / 2 はモード，16〜31 は深度推定の設定．DepthConfig）
+//  stdout: 1 行 1 JSON（制御メッセージには必ず 1 行で応答する：{"mode": n} / {"depth": {...}}）
 //
 
 import Foundation
@@ -76,17 +77,23 @@ nonisolated enum SidecarBootstrap {
 
     private static func contentStamp(of dir: URL) throws -> String {
         var hasher = SHA256()
-        for name in ["landmarker.py", "pyproject.toml", "uv.lock"] {
+        for name in ["landmarker.py", "depth_assist.py", "pyproject.toml", "uv.lock"] {
             if let data = try? Data(contentsOf: dir.appendingPathComponent(name)) { hasher.update(data: data) }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// `uv sync` を実行して依存関係を揃える（初回は数十秒かかる）。
-    static func sync(uv: URL, project: URL) throws {
+    /// withDepth は深度推定の任意の依存関係（extra "depth"：depth_pro_2）も入れるか。uv sync は指定しない extra を
+    /// 取り除くので，一度入れたら同期のたびに指定する（呼び出し側が hasDepthExtra と設定から決める）。
+    /// 深度推定を禁止しているとき（DepthPolicy）は指定しても入れない
+    static func sync(uv: URL, project: URL, withDepth: Bool = false) throws {
         let p = Process()
         p.executableURL = uv
         var arguments = ["sync", "--project", project.path, "--python", "3.12"]
+        if withDepth && DepthPolicy.currentDisabledReason == nil {
+            arguments += ["--extra", "depth"]
+        }
         if needsOpenCVReinstall(project: project) {
             arguments += ["--reinstall-package", "opencv-contrib-python"]
         }
@@ -130,11 +137,29 @@ nonisolated enum SidecarBootstrap {
         return false
     }
 
+    /// サイドカーの環境に深度推定の依存関係（depth_pro_2）が入っているか（.venv の site-packages を見る）
+    static func hasDepthExtra(project: URL) -> Bool {
+        let fm = FileManager.default
+        let lib = project.appendingPathComponent(".venv/lib", isDirectory: true)
+        guard let pythons = try? fm.contentsOfDirectory(atPath: lib.path) else { return false }
+        return pythons.contains { python in
+            python.hasPrefix("python") && fm.fileExists(atPath: lib.appendingPathComponent(python)
+                .appendingPathComponent("site-packages/depth_pro_2/__init__.py").path)
+        }
+    }
+
     static func environment(uv: URL) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        environment(uv: uv, base: ProcessInfo.processInfo.environment,
+                    depthDisabled: DepthPolicy.currentDisabledReason != nil)
+    }
+
+    /// depthDisabled（UserDefaults の禁止スイッチを含む）なら，サイドカーにも ML_DEPTH=off を渡して確実に止める
+    static func environment(uv: URL, base: [String: String], depthDisabled: Bool) -> [String: String] {
+        var env = base
         let extra = [uv.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         env["PATH"] = (extra + [(env["PATH"] ?? "")]).joined(separator: ":")
         env["PYTHONUNBUFFERED"] = "1"
+        if depthDisabled { env["ML_DEPTH"] = "off" }
         return env
     }
 }
@@ -145,6 +170,8 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     var onReady: (@Sendable () -> Void)?
     /// モード切り替えの完了（サイドカーが返したモード番号）
     var onMode: (@Sendable (Int) -> Void)?
+    /// 深度推定の設定の応答（サイドカーが返した状態）
+    var onDepth: (@Sendable (DepthStatus) -> Void)?
     var onExit: (@Sendable (Int32, String) -> Void)?
 
     private let process = Process()
@@ -161,6 +188,8 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
 
     /// 推論中（送ったフレームの結果待ち）かどうか
     var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return busy }
+    /// プロセスが動いているか（終了したら false）
+    var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
 
     func start(uv: URL, project: URL) throws {
         process.executableURL = uv
@@ -225,14 +254,20 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     /// 制御メッセージ（payload_len = 0，timestamp = モード番号）を送る。推論中は送れない（false）。
     /// 応答（{"mode": n}）が来るまで busy にして，フレームの送信を止める。
     @discardableResult
-    func sendControl(mode: Int) -> Bool {
+    func sendControl(mode: Int) -> Bool { sendControl(value: mode) }
+
+    /// 深度推定の設定を送る。応答（{"depth": {...}}）が来るまで busy（同期の設定では重みの読み込みを待つ）
+    @discardableResult
+    func sendControl(depth: DepthConfig) -> Bool { sendControl(value: depth.controlValue) }
+
+    private func sendControl(value: Int) -> Bool {
         lock.lock()
         guard running, isReady, !busy else { lock.unlock(); return false }
         busy = true
         lock.unlock()
         var header = Data(capacity: 12)
         var len = UInt32(0).bigEndian
-        var m = UInt64(mode).bigEndian
+        var m = UInt64(value).bigEndian
         header.append(Data(bytes: &len, count: 4))
         header.append(Data(bytes: &m, count: 8))
         do {
@@ -265,6 +300,9 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
             } else if let m = obj["mode"] as? Int {
                 lock.lock(); busy = false; lock.unlock()
                 onMode?(m)
+            } else if obj["depth"] != nil {
+                lock.lock(); busy = false; lock.unlock()
+                onDepth?(DepthStatus(json: obj["depth"]) ?? DepthStatus(state: .off, error: "応答を読めません"))
             }
         }
     }
