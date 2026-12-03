@@ -1,12 +1,13 @@
 """推論ワーカー（別スレッド）．1 フレームだけ in-flight にし，追いつかない分は捨てる．動画の取り込みもここで行う."""
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QThread, Signal, Slot
+from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, Signal, Slot
 
 from ..detectors import MODE_SINGLE
 from ..importer import import_video
@@ -20,6 +21,7 @@ class Worker(QObject):
     failed = Signal(str)
     import_progress = Signal(int, int)
     import_finished = Signal(object, str)              # Recorder | None, error message
+    recording_stopped = Signal(object, str)            # Recorder | None, error message
 
     def __init__(self):
         super().__init__()
@@ -78,12 +80,29 @@ class Worker(QObject):
             self.busy.clear()
 
     @Slot()
+    def stop_recording(self):
+        """録画を止めて書き出しを閉じる（動画の書き出しを閉じるのに時間がかかるので GUI のスレッドでは行わない）."""
+        try:
+            self.recording_stopped.emit(self.pipeline.stop_recording(), "")
+        except Exception as e:
+            self.recording_stopped.emit(None, f"{type(e).__name__}: {e}")
+
+    @Slot()
     def shutdown(self):
-        self.pipeline.close()
+        """後片付け（録画の書き出しを閉じ，モデルを閉じる）をしてから，このスレッドのイベントループを止める."""
+        try:
+            self.pipeline.close()
+        except Exception as e:
+            print("終了処理に失敗しました:", e, file=sys.stderr, flush=True)
+        finally:
+            QThread.currentThread().quit()
 
 
 class WorkerThread:
     """Worker を別スレッドで動かすための入れ物."""
+
+    STOP_TIMEOUT_MS = 60000
+    _unfinished: list["WorkerThread"] = []   # 終了を待ちきれなかったもの（動いている QThread を破棄しないように持っておく）
 
     def __init__(self):
         self.thread = QThread()
@@ -91,7 +110,21 @@ class WorkerThread:
         self.worker.moveToThread(self.thread)
         self.thread.start()
 
-    def stop(self):
-        self.worker.shutdown()
-        self.thread.quit()
-        self.thread.wait(3000)
+    def stop(self, timeout_ms: int | None = None) -> bool:
+        """動画の処理を中止させ，ワーカーのスレッドで後片付けをしてからスレッドを止める．止まったら True．
+
+        後片付け（shutdown）はワーカーのスレッドのキューに積むので，処理中の動画（run_import）が中止して
+        戻ってから実行される．shutdown の最後にイベントループを止めるので，ここではスレッドの終了を待つだけでよい
+        （quit を先に呼ぶと，積んだ shutdown が実行されないまま止まることがある）．"""
+        self.worker.cancel_import.set()
+        QMetaObject.invokeMethod(self.worker, "shutdown", Qt.ConnectionType.QueuedConnection)
+        finished = self.thread.wait(self.STOP_TIMEOUT_MS if timeout_ms is None else timeout_ms)
+        if not finished:
+            # 動いている QThread を破棄すると異常終了するので，参照を残しておく（run() はプロセスをそのまま終える）
+            print("推論のスレッドが終わらないまま終了します", file=sys.stderr, flush=True)
+            WorkerThread._unfinished.append(self)
+        return finished
+
+    @classmethod
+    def any_unfinished(cls) -> bool:
+        return any(w.thread.isRunning() for w in cls._unfinished)

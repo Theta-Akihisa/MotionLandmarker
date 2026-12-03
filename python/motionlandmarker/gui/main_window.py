@@ -216,6 +216,7 @@ class MainWindow(QMainWindow):
     _submit = Signal(object, int)
     _set_mode = Signal(int)
     _run_import = Signal(str, str, bool)
+    _stop_recording = Signal()
 
     def __init__(self):
         super().__init__()
@@ -231,6 +232,8 @@ class MainWindow(QMainWindow):
         self.slot_histories = {s: M.History() for s in range(1, MAX_PEOPLE + 1)}
         self.inference_times: list[float] = []
         self.recording = False
+        self.saving_recording = False    # 録画を止めて，ワーカーで書き出しを閉じている最中
+        self.closing = False
         self.importing = False
         self.switching_mode = False
         self.worker_ready = False
@@ -248,9 +251,11 @@ class MainWindow(QMainWindow):
         w.mode_changed.connect(self._on_mode_changed)
         w.import_progress.connect(self._on_import_progress)
         w.import_finished.connect(self._on_import_finished)
+        w.recording_stopped.connect(self._on_recording_stopped)
         self._submit.connect(w.process)
         self._set_mode.connect(w.set_mode)
         self._run_import.connect(w.run_import)
+        self._stop_recording.connect(w.stop_recording)
 
         self.camera = Camera(self)
         self.camera.frame.connect(self._on_camera_frame)
@@ -613,6 +618,8 @@ class MainWindow(QMainWindow):
 
     def _on_result(self, res):
         """res は pipeline.Processed（ライブと動画の処理中）."""
+        if self.closing:
+            return
         self.frame_seen = True
         self.history_dirty = True
         if self.playback.url is None:
@@ -759,17 +766,16 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- recording
     def _toggle_recording(self):
         if self.recording:
-            r = self.wt.worker.pipeline.stop_recording()
+            # 書き出しを閉じるのはワーカーのスレッドで行う（処理中のフレームの後．終わったら _on_recording_stopped）
             self.recording = False
+            self.saving_recording = True
             self.btn_record.setText("⏺\nRecord")
             self.video.badge_tr = None
-            if r is not None:
-                self.last_overlay = r.overlay_url
-                msg = f"{r.frame_count} フレームを保存: {self.output_root}"
-                self.msg_label.setText(msg)
+            self.msg_label.setText("録画を保存中…")
             self._refresh_buttons()
+            self._stop_recording.emit()
             return
-        if not self.worker_ready or self.importing or self.switching_mode:
+        if not self.worker_ready or self.importing or self.switching_mode or self.saving_recording:
             return
         if self.playback.url is not None:
             self._stop_playback()
@@ -790,12 +796,23 @@ class MainWindow(QMainWindow):
         self.msg_label.setText("")
         self._refresh_buttons()
 
+    def _on_recording_stopped(self, r, error: str):
+        if self.closing:
+            return
+        self.saving_recording = False
+        if r is not None:
+            self.last_overlay = r.overlay_url
+            self.msg_label.setText(f"{r.frame_count} フレームを保存: {self.output_root}")
+        else:
+            self.msg_label.setText(f"録画の保存に失敗: {error}" if error else "")
+        self._refresh_buttons()
+
     def _refresh_buttons(self):
-        busy = self.recording or self.importing
+        busy = self.recording or self.importing or self.saving_recording
         self.btn_playrec.setEnabled(self.last_overlay is not None and not busy)
         self.btn_choose.setEnabled(not busy)
         self.btn_import.setEnabled(self.worker_ready and not busy)
-        self.btn_outdir.setEnabled(not self.recording)
+        self.btn_outdir.setEnabled(not self.recording and not self.saving_recording)
         self.person_combo.setEnabled(not busy and not self.switching_mode)
         self.btn_playrec.setText("⏹\nLive" if self.playback.url is not None else "▶\nPlay")
 
@@ -978,6 +995,8 @@ class MainWindow(QMainWindow):
         self.video.badge_tl = f"処理中: {done} / {total} フレーム"
 
     def _on_import_finished(self, recorder, error: str):
+        if self.closing:
+            return
         self.importing = False
         self.btn_import.setText("⬇\n動画を処理…")
         self.btn_import.clicked.disconnect()
@@ -1016,8 +1035,11 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- close
     def closeEvent(self, event):
-        if self.recording:
-            self._toggle_recording()
+        # 録画中・動画の処理中でも，ワーカーのスレッドで書き出しを閉じてから終える（WorkerThread.stop が
+        # 動画の処理を中止させ，処理が戻るのを待ってから後片付けする）．この後に届くワーカーの通知は無視する
+        self.closing = True
+        self.recording = False
+        self.chart_timer.stop()
         self.playback.close()
         self.camera.stop()
         self.wt.stop()
@@ -1032,4 +1054,10 @@ def run() -> int:
     app.setWindowIcon(app_icon())
     win = MainWindow()
     win.show()
-    return app.exec()
+    code = app.exec()
+    if WorkerThread.any_unfinished():
+        # 推論のスレッドが終わらなかった（WorkerThread.stop）．動いている QThread を破棄すると異常終了するので，
+        # Python の終了処理を通さずにプロセスを終える
+        sys.stdout.flush(); sys.stderr.flush()
+        os._exit(code)
+    return code
