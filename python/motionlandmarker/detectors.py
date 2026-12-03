@@ -442,6 +442,11 @@ class Detector:
         return Frame(timestamp_ms=ts, person=person, others=others)
 
     def close(self):
+        """検出器を閉じる（次の detect で作り直す）．作り直した検出器は時刻の履歴を持たないので，
+        時刻の単調補正と入力サイズの記録もやり直す（ライブの後に動画を処理すると，動画の時刻が
+        ライブの最後の時刻より小さく，1 ms 刻みに補正されて平滑化が効きすぎていた）."""
         if self._impl is not None:
             self._impl.close()
             self._impl = None
+        self._last_shape = None
+        self._last_ts = -1
