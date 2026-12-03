@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import sys
 import time
 from datetime import datetime
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, QSettings, QUrl, Signal, QMetaObject, Q_ARG, Slot
+from PySide6.QtCore import Qt, QObject, QTimer, QSettings, QUrl, Signal, QMetaObject, Q_ARG, Slot
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
                                QComboBox, QCheckBox, QPushButton, QSplitter, QScrollArea, QSlider,
@@ -40,6 +41,10 @@ def default_output_root() -> Path:
     return Path.home() / "Documents" / "MotionLandmarker" / "results_data"
 
 
+class _PlaybackSignals(QObject):
+    loaded = Signal(int, object, object, str)       # 世代，PeopleTrack | None，DepthTrack | None，失敗の理由
+
+
 class Playback:
     """録画の再生（cv2 で読み，QTimer で進める）．raw / skeleton / overlay の差し替えと非表示に対応．
 
@@ -48,9 +53,16 @@ class Playback:
     overlay 表示中は人物ごとの Box を生映像から作り直すため，raw 動画も並行して読む（raw_frame）．
     """
 
-    def __init__(self, on_frame, on_tick):
+    def __init__(self, on_frame, on_tick, on_loaded=None, on_load_failed=None):
         self.on_frame = on_frame
         self.on_tick = on_tick
+        # people.json は大きいことがあるので別スレッドで読む．読み終えたら on_loaded()，失敗したら on_load_failed(理由)
+        self.on_loaded = on_loaded or (lambda: None)
+        self.on_load_failed = on_load_failed or (lambda msg: None)
+        self.loading = False
+        self._generation = 0            # 開き直したら古い読み込みの結果を捨てる
+        self._signals = _PlaybackSignals()
+        self._signals.loaded.connect(self._on_people_loaded)
         self.cap: cv2.VideoCapture | None = None
         self.url: Path | None = None
         self.file: Path | None = None
@@ -94,6 +106,8 @@ class Playback:
         return max(1, int(round(1000.0 / self.fps)))
 
     def open(self, url: Path):
+        """録画を開く．開けない（動画が読めない，CSV が壊れている等）ときは例外を送出する（呼び出し側で close する）．
+        people.json があれば別スレッドで読み，読み終えてから再生を始める（それまでは先頭のフレームを出す）."""
         self.close()
         self.url = url
         parts = recording_parts(url)
@@ -104,15 +118,48 @@ class Playback:
                 self.variant = variant
             self.file = variant_path(root, stem, self.variant)
         else:
-            self.available = {"hidden"}
+            # 録画の配置でない動画：その動画そのものを出す（非表示から戻れるように，今の表示も選べるようにする）
+            if self.variant == "hidden":
+                self.variant = "overlay"
+            self.available = {self.variant, "hidden"}
             self.file = url
-        self.timeline = Timeline.load_for_video(url)
-        self.people = PeopleTrack.load_for_video(url)
-        self.depth = DepthTrack.load_for_video(url) if self.people is None else None
-        if self.people is not None and parts and "raw" in self.available:
-            self.raw_cap = cv2.VideoCapture(str(variant_path(parts[1], parts[0], "raw")))
         self._open_file(self.file)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"動画を読めません: {self.file.name}")
+        self.timeline = Timeline.load_for_video(url)
         self.index = 0
+        people_path = PeopleTrack.path_for_video(url)
+        if people_path is not None and people_path.exists():
+            self.loading = True
+            gen = self._generation
+            threading.Thread(target=self._load_people, args=(gen, url), name="people.json", daemon=True).start()
+            self.seek(0)
+        else:
+            self.depth = DepthTrack.load_for_video(url)
+            self.play()
+
+    def _load_people(self, gen: int, url: Path):
+        """別スレッド：people.json（無ければ / 使えなければ 1 人モードの depth.json）を読む."""
+        try:
+            people = PeopleTrack.load_for_video(url)
+            depth = DepthTrack.load_for_video(url) if people is None else None
+            self._signals.loaded.emit(gen, people, depth, "")
+        except Exception as e:
+            self._signals.loaded.emit(gen, None, None, f"{type(e).__name__}: {e}")
+
+    def _on_people_loaded(self, gen: int, people, depth, error: str):
+        if gen != self._generation or self.url is None:
+            return      # 読み込み中に閉じた / 別の録画を開いた
+        self.loading = False
+        if error:
+            self.on_load_failed(error)
+            return
+        self.people, self.depth = people, depth
+        parts = recording_parts(self.url)
+        if people is not None and parts and "raw" in self.available:
+            self.raw_cap = cv2.VideoCapture(str(variant_path(parts[1], parts[0], "raw")))
+        self.seek(self.index)       # 人物ごとの Box を付けて描き直す（生映像の位置も揃える）
+        self.on_loaded()
         self.play()
 
     def _open_file(self, path: Path):
@@ -133,6 +180,7 @@ class Playback:
             return
         parts = recording_parts(self.url)
         if parts is None:
+            self.seek(self.index)   # 録画の配置でない動画は差し替える動画が無い．非表示から戻したら今のフレームを出し直す
             return
         stem, root, _ = parts
         target = variant_path(root, stem, v)
@@ -142,7 +190,7 @@ class Playback:
         self.seek(self.index)
 
     def play(self):
-        if self.cap is None:
+        if self.cap is None or self.loading:    # 読み込みが終わったら再生を始める
             return
         if self.frames and self.index >= self.frames - 1:
             self.seek(0)
@@ -199,6 +247,8 @@ class Playback:
 
     def close(self):
         self.pause()
+        self._generation += 1
+        self.loading = False
         if self.cap is not None:
             self.cap.release()
             self.cap = None
@@ -240,7 +290,8 @@ class MainWindow(QMainWindow):
         self.frame_seen = False          # カメラの実フレームを 1 枚以上処理したか（録画サイズが決まる）
         self.history_dirty = False
         self.last_overlay: Path | None = None
-        self.playback = Playback(self._on_playback_frame, self._on_playback_tick)
+        self.playback = Playback(self._on_playback_frame, self._on_playback_tick,
+                                 self._on_playback_loaded, self._on_playback_load_failed)
         self.t0 = time.monotonic()
 
         self.wt = WorkerThread()
@@ -859,7 +910,12 @@ class MainWindow(QMainWindow):
 
     def _start_playback(self, url: Path):
         self.camera.stop()
-        self.playback.open(url)
+        try:
+            self.playback.open(url)
+        except Exception as e:
+            # 壊れた録画（動画が読めない，CSV が壊れている等）：再生をやめてライブに戻す
+            self._on_playback_load_failed(f"{type(e).__name__}: {e}", url)
+            return
         self.transport.setVisible(True)
         self.btn_zoom_all.setVisible(True)
         self.style_label.setText("再生映像")
@@ -868,14 +924,30 @@ class MainWindow(QMainWindow):
             cb.setVisible(False)
         self.mirror_check.setVisible(False)
         self.seek_slider.setRange(0, max(0, self.playback.frames - 1))
-        self.video.badge_tl = f"再生中: {url.name}" + ("" if self.playback.timeline else "（波形データなし）")
-        if self.playback.depth is None:
-            self.video.badge_depth = None
         self.graph_panel.set_mouse_enabled(True)
+        if self.playback.loading:
+            self.video.badge_tl = f"読み込み中: {url.name}（人物ごとのデータ）…"
+        self._on_playback_loaded()
+        self._refresh_buttons()
+
+    def _on_playback_loaded(self):
+        """再生する録画のデータ（people.json は別スレッドで読む）が揃った（または揃う前の仮の表示）."""
+        pb = self.playback
+        if pb.url is None:
+            return
+        if not pb.loading:
+            self.video.badge_tl = f"再生中: {pb.url.name}" + ("" if pb.timeline else "（波形データなし）")
+        if pb.depth is None:
+            self.video.badge_depth = None
         self._update_slot_selector()
         self._load_playback_timeline()
         self._zoom_all()
-        self._refresh_buttons()
+
+    def _on_playback_load_failed(self, msg: str, url: Path | None = None):
+        url = url or self.playback.url
+        self._stop_playback()
+        self.msg_label.setText(f"録画を開けません（{url.name if url else ''}）: {msg}")
+        print("playback error:", msg, file=sys.stderr, flush=True)
 
     def _stop_playback(self):
         self.playback.close()

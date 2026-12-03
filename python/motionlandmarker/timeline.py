@@ -128,6 +128,69 @@ def _opt_float(v) -> float | None:
     return float(v) if isinstance(v, (int, float)) else None
 
 
+def iter_json_array(path: Path, chunk_size: int = 1 << 20):
+    """JSON の配列のファイルを 1 要素ずつ読む（全体を一度に Python のオブジェクトにしない）．
+    書き方（インデントや改行）は問わない．配列でない・壊れているときは ValueError（json.JSONDecodeError）."""
+    decoder = json.JSONDecoder()
+    with open(path, encoding="utf-8") as f:
+        buf, pos, eof = "", 0, False
+
+        def fill() -> bool:
+            nonlocal buf, pos, eof
+            if eof:
+                return False
+            chunk = f.read(chunk_size)
+            if not chunk:
+                eof = True
+                return False
+            buf = buf[pos:] + chunk
+            pos = 0
+            return True
+
+        def skip_ws():
+            nonlocal pos
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf) or not fill():
+                    return
+
+        skip_ws()
+        if pos >= len(buf) or buf[pos] != "[":
+            raise json.JSONDecodeError("JSON の配列ではありません", buf, pos)
+        pos += 1
+        first = True
+        while True:
+            skip_ws()
+            if pos >= len(buf):
+                raise json.JSONDecodeError("配列が閉じていません", buf, pos)
+            if buf[pos] == "]":
+                return
+            if not first:
+                if buf[pos] != ",":
+                    raise json.JSONDecodeError("',' がありません", buf, pos)
+                pos += 1
+                skip_ws()
+            while True:
+                try:
+                    item, end = decoder.raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if fill():          # 要素の途中でバッファが切れている．続きを読んでやり直す
+                        continue
+                    raise
+                # 数値はバッファの端で切れていても読めてしまう（"1.5e-7" が "1." で切れると 1 と読める）ので，
+                # 要素の後ろに区切り（, か ]）が見えるまで読み足してやり直す
+                rest = end
+                while rest < len(buf) and buf[rest] in " \t\r\n":
+                    rest += 1
+                if (rest >= len(buf) or buf[rest] not in ",]") and fill():
+                    continue
+                break
+            pos = end
+            first = False
+            yield item
+
+
 class PeopleTrack:
     """複数人モードの録画（{stem}_people.json）の人物ごとの Box と指標．
 
@@ -153,26 +216,31 @@ class PeopleTrack:
 
     @classmethod
     def load_for_video(cls, video: Path) -> "PeopleTrack | None":
-        """people.json が無い，または人物番号・Box の無い古い録画なら None（従来の表示にフォールバック）."""
-        parts = recording_parts(video)
-        if parts is None:
-            return None
-        stem, root, _ = parts
-        path = root / "json" / stem / f"{stem}_people.json"
-        if not path.exists():
-            return None
-        try:
-            with open(path, encoding="utf-8") as f:
-                rows = json.load(f)
-        except (OSError, ValueError):
+        """people.json が無い，壊れている，または人物番号・Box の無い古い録画なら None（従来の表示にフォールバック）．
+        大きいことがあるので，GUI では別スレッドで呼ぶ."""
+        path = cls.path_for_video(video)
+        if path is None or not path.exists():
             return None
         cap = cv2.VideoCapture(str(video))
         w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
         cap.release()
-        return cls.from_rows(rows, w / h if w > 0 and h > 0 else 16 / 9)
+        try:
+            # 1 フレームずつ読んで必要な値だけ numpy にする（ファイル全体を Python の dict にすると何倍ものメモリを使う）
+            return cls.from_rows(iter_json_array(path), w / h if w > 0 and h > 0 else 16 / 9)
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def path_for_video(video: Path) -> Path | None:
+        parts = recording_parts(video)
+        if parts is None:
+            return None
+        stem, root, _ = parts
+        return root / "json" / stem / f"{stem}_people.json"
 
     @classmethod
-    def from_rows(cls, rows: list, aspect: float = 16 / 9) -> "PeopleTrack | None":
+    def from_rows(cls, rows, aspect: float = 16 / 9) -> "PeopleTrack | None":
+        """rows は people.json の行（list でも 1 行ずつ返す iterable でもよい）."""
         ts, frames = [], []
         any_slot = False
         for row in rows:
