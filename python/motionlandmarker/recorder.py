@@ -249,6 +249,10 @@ class Recorder:
             if self._json_depth is not None:
                 self._json_depth.abandon()
             (self.json_dir / f"{self.stem}_depth.json").unlink(missing_ok=True)
+        if not self.multi_person:
+            # 同じ名前を複数人で処理した後に 1 人で処理し直したとき，古い人物ごとの枠と指標を再生しないように
+            # （再生側は people.json の有無で複数人の録画とみなす）
+            (self.json_dir / f"{self.stem}_people.json").unlink(missing_ok=True)
 
     @property
     def output_paths(self) -> list[Path]:
