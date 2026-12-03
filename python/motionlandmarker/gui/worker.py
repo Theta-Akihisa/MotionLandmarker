@@ -18,7 +18,8 @@ class Worker(QObject):
     result = Signal(object)                            # pipeline.Processed
     ready = Signal()
     mode_changed = Signal(int)
-    failed = Signal(str)
+    mode_failed = Signal(int, str)                     # 戻したモード，理由（モードの切り替えの失敗）
+    failed = Signal(str)                               # 準備やフレームの処理の失敗
     import_progress = Signal(int, int)
     import_finished = Signal(object, str)              # Recorder | None, error message
     recording_stopped = Signal(object, str)            # Recorder | None, error message
@@ -52,15 +53,25 @@ class Worker(QObject):
 
     @Slot(int)
     def set_mode(self, mode: int):
+        """モードを切り替え，検出器を先に作っておく．作れなかったら（ultralytics が無い，YOLO の重みの
+        ダウンロードの失敗など）元のモードに戻し，戻したモードと理由を mode_failed で知らせる."""
         self.busy.set()
+        old = self.pipeline.mode
+        dummy = np.zeros((360, 640, 3), np.uint8)
         try:
             self.pipeline.set_mode(mode)
-            dummy = np.zeros((360, 640, 3), np.uint8)
-            self.pipeline.process(dummy, 0)
+            self.pipeline.process(dummy, 0)     # 検出器はここで作られる（失敗するならここ）
             self.pipeline.reset_timing()
             self.mode_changed.emit(mode)
         except Exception as e:
-            self.failed.emit(str(e))
+            msg = str(e).strip() or type(e).__name__
+            try:
+                self.pipeline.set_mode(old)
+                self.pipeline.process(dummy, 0)
+                self.pipeline.reset_timing()
+            except Exception as e2:
+                msg += f"（元のモードにも戻せません: {e2}）"
+            self.mode_failed.emit(self.pipeline.mode, msg)
         finally:
             self.busy.clear()
 

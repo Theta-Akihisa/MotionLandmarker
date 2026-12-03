@@ -249,6 +249,7 @@ class MainWindow(QMainWindow):
         w.ready.connect(self._on_worker_ready)
         w.failed.connect(self._on_worker_failed)
         w.mode_changed.connect(self._on_mode_changed)
+        w.mode_failed.connect(self._on_mode_failed)
         w.import_progress.connect(self._on_import_progress)
         w.import_finished.connect(self._on_import_finished)
         w.recording_stopped.connect(self._on_recording_stopped)
@@ -597,9 +598,21 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"推論エラー: {msg}")
         self.status_label.setToolTip(msg)
         self.status_label.setStyleSheet("color: red")
-        self.switching_mode = False
-        self._refresh_buttons()     # 切り替え中に押せなくした人数の選択を戻す
+        self._refresh_buttons()
         print("inference error:", msg, file=sys.stderr, flush=True)
+
+    def _on_mode_failed(self, mode: int, msg: str):
+        """モードを切り替えられなかった．ワーカーは mode（元のモード）に戻っているので，人数の選択もそれに戻す."""
+        self._on_mode_changed(mode)
+        self.person_combo.blockSignals(True)
+        self.person_combo.setCurrentIndex(max(0, self.person_combo.findData(mode)))
+        self.person_combo.blockSignals(False)
+        # 状態表示は次のフレームで書き換わるので，理由はメッセージの行にも残す
+        self.status_label.setText(f"モードを切り替えられません: {msg}")
+        self.status_label.setToolTip(msg)
+        self.status_label.setStyleSheet("color: red")
+        self.msg_label.setText(f"{MODE_LABELS.get(mode, mode)}モードに戻しました（切り替えられません: {msg}）")
+        print("mode switch error:", msg, file=sys.stderr, flush=True)
 
     def _on_mode_changed(self, mode: int):
         self.switching_mode = False
@@ -818,7 +831,8 @@ class MainWindow(QMainWindow):
         busy = self.recording or self.importing or self.saving_recording
         self.btn_playrec.setEnabled(self.last_overlay is not None and not busy)
         self.btn_choose.setEnabled(not busy)
-        self.btn_import.setEnabled(self.worker_ready and not busy)
+        # 動画の処理中はこのボタンが「中止」になる．モードの切り替え中は処理を始められない（切り替えの後のモードで処理するため）
+        self.btn_import.setEnabled(self.importing or (self.worker_ready and not busy and not self.switching_mode))
         self.btn_outdir.setEnabled(not self.recording and not self.saving_recording)
         self.person_combo.setEnabled(not busy and not self.switching_mode)
         self.btn_playrec.setText("⏹\nLive" if self.playback.url is not None else "▶\nPlay")
@@ -979,7 +993,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- import / output
     def _import_video(self):
-        if not self.worker_ready or self.recording or self.importing:
+        if not self.worker_ready or self.recording or self.importing or self.switching_mode or self.saving_recording:
             return
         path, _ = QFileDialog.getOpenFileName(self, "処理する動画を選ぶ", "", "動画 (*.mp4 *.mov *.m4v *.avi *.mkv)")
         if not path:
