@@ -154,9 +154,13 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     @discardableResult
     private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> Bool {
-        guard client.isReady, !client.isBusy,
-              let image = FrameEncoder.cgImage(from: pb),
-              let jpeg = FrameEncoder.jpeg(image, width: Self.inferenceWidth) else { return false }
+        guard client.isReady, !client.isBusy else { return false }
+        // 深度推定を使うときは画素を平均して縮小し，圧縮しない（BMP）で送る。Depth Pro 2 の焦点距離の推定（最初のフレームで
+        // 1 度だけ）が入力の画質に敏感で，粗い縮小と JPEG の圧縮で距離が Python 版（元の画像を INTER_AREA で縮小）より
+        // 大きく出ていたため
+        let lossless = queue.sync { depthConfig.on }
+        guard let image = FrameEncoder.cgImage(from: pb),
+              let jpeg = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return false }
         let wire: Int = queue.sync {
             var w = originalMs + wireOffset
             if w <= lastWire {
@@ -398,19 +402,33 @@ nonisolated enum FrameEncoder {
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
+    /// サイドカーに送る画像：幅 `width` に縮小して符号化する（サイドカーは cv2.imdecode で読むので形式は問わない）。
+    /// lossless（深度推定を使うとき）は画素を平均して縮小し（.high．Python 版の INTER_AREA に近い），圧縮しない BMP にする。
+    /// それ以外は従来どおり（.low で縮小して JPEG 0.85）
+    static func encode(_ image: CGImage, width: Int, lossless: Bool) -> Data? {
+        lossless ? encode(image, width: width, type: .bmp, quality: nil, interpolation: .high)
+            : jpeg(image, width: width)
+    }
+
     /// 幅 `width` に縮小して JPEG にする
     static func jpeg(_ image: CGImage, width: Int, quality: Double = 0.85) -> Data? {
+        encode(image, width: width, type: .jpeg, quality: quality, interpolation: .low)
+    }
+
+    private static func encode(_ image: CGImage, width: Int, type: UTType, quality: Double?,
+                               interpolation: CGInterpolationQuality) -> Data? {
         let height = max(1, image.height * width / max(1, image.width))
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        ctx.interpolationQuality = .low
+        ctx.interpolationQuality = interpolation
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         guard let small = ctx.makeImage() else { return nil }
         let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+        guard let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
         else { return nil }
-        CGImageDestinationAddImage(dest, small, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        let props: [CFString: Any] = quality.map { [kCGImageDestinationLossyCompressionQuality: $0] } ?? [:]
+        CGImageDestinationAddImage(dest, small, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
     }

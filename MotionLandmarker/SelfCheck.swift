@@ -18,6 +18,8 @@
 import AVFoundation
 import QuartzCore
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 nonisolated enum SelfCheck {
     /// 再生のタイル表示と同じ方法（AVPlayerItemVideoOutput）で，再生中・一時停止してシーク後に
@@ -258,6 +260,23 @@ nonisolated enum SelfCheck {
             check(err.timestampMs == 4 && err.pose.isEmpty, "応答：失敗したフレームの結果（error 付きの空の結果）を読む")
         } else {
             check(false, "応答：失敗したフレームの結果を読めない")
+        }
+        // サイドカーに送る画像：深度推定を使うときは圧縮しない（BMP），それ以外は JPEG。どちらも幅 640 に縮小する
+        let gctx = CGContext(data: nil, width: 1280, height: 720, bitsPerComponent: 8, bytesPerRow: 0,
+                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        gctx?.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
+        gctx?.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+        if let src = gctx?.makeImage() {
+            func decoded(_ d: Data?) -> (String, Int, Int)? {
+                guard let d, let s = CGImageSourceCreateWithData(d as CFData, nil), let t = CGImageSourceGetType(s),
+                      let img = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return nil }
+                return (t as String, img.width, img.height)
+            }
+            let bmp = decoded(FrameEncoder.encode(src, width: 640, lossless: true))
+            let jpg = decoded(FrameEncoder.encode(src, width: 640, lossless: false))
+            check(bmp?.0 == UTType.bmp.identifier && bmp?.1 == 640 && bmp?.2 == 360
+                  && jpg?.0 == UTType.jpeg.identifier && jpg?.1 == 640 && jpg?.2 == 360,
+                  "送る画像：深度推定を使うときは BMP（圧縮しない），それ以外は JPEG（幅 640）")
         }
         let syncReply = DepthStatus(json: ["on": true, "sync": true, "state": "ready"])
         check(syncReply?.sync == true && DepthStatus(json: ["on": false, "error": "x"])?.sync == nil,
