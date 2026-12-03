@@ -56,6 +56,7 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
         raise
     finally:
         pipeline.depth_sync = False
+        pipeline.release_depth_model()   # 動画用の深度推定のモデルを残さない（ライブは別のモデルを使う）
         cap.release()
         pipeline.reset_tracking()
     r = pipeline.stop_recording()

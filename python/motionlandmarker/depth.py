@@ -246,10 +246,15 @@ class DepthEstimator:
             return None
         return d
 
-    def close(self):
+    def close(self, timeout: float | None = None):
+        """推定のスレッドを止める．timeout を渡したら終わるまで（最大 timeout 秒）待つ（終わったら True）．
+        推定中・モデルの読み込み中はそれが終わってから止まる．"""
         with self._cond:
             self._stop = True
             self._cond.notify()
+        if timeout is not None:
+            self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     def _run(self):
         try:
@@ -275,10 +280,15 @@ class DepthEstimator:
                 print("深度推定に失敗しました:", self.error, file=sys.stderr, flush=True)
                 continue
             self.last_ms = (time.monotonic() - t) * 1000
+            self.error = None       # 一時的な失敗から戻ったら「使えません」の表示を消す
             with self._lock:
                 self._latest = d
             # GPU を YOLO と分け合うため，次の推定まで間を空ける（その間に来たフレームは最新のものだけ残る）
-            time.sleep(max(0.0, self.interval_ms / 1000 - self.last_ms / 1000))
+            # （止めるとき（close）はすぐ起きる）
+            deadline = time.monotonic() + max(0.0, self.interval_ms / 1000 - self.last_ms / 1000)
+            with self._cond:
+                while not self._stop and (remaining := deadline - time.monotonic()) > 0:
+                    self._cond.wait(remaining)
 
 
 def disabled_by_env() -> bool:

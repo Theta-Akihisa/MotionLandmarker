@@ -1,6 +1,7 @@
 """検出 → 指標 → 描画 → 録画 の流れ（GUI に依存しない）．Swift 版 LandmarkPipeline の移植."""
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -48,7 +49,8 @@ class Pipeline:
         self.depth_enabled = False
         self.depth_sync = False
         self._depth_async: D.DepthEstimator | None = None
-        self._depth_model: D.DepthModel | None = None
+        self._depth_model: D.DepthModel | None = None     # 動画の処理用（同期）．処理が終わったら捨てる
+        self._closed_estimators: list[D.DepthEstimator] = []   # 止めたが終わるのを待っていないもの
         self.depth_used = False                       # 直近のフレームで深度マップを使えたか
         self._depth_view: D.DepthView | None = None   # 直近に作った深度の画像（新しい深度マップが来たときだけ作り直す）
         # 複数人モードのカメラ映像では，人どうしの切り出しが重なっているときだけ頻繁に推定する（重なりが無ければ距離の更新だけ）．
@@ -94,8 +96,11 @@ class Pipeline:
     def _depth_for(self, bgr: np.ndarray, timestamp_ms: int) -> "D.DepthMap | None":
         if not self.depth_enabled:
             if self._depth_async is not None:
+                # ここ（ロックの中）では待たない．終わるのを待つのは close() で
                 self._depth_async.close()
+                self._closed_estimators.append(self._depth_async)
                 self._depth_async = None
+            self._depth_model = None
             self.detector.clear_geometry()
             self._depth_view = None
             return None
@@ -218,10 +223,22 @@ class Pipeline:
             r.finish()
         return r
 
-    def close(self):
+    def release_depth_model(self):
+        """動画の処理用の深度推定のモデルを捨てる（処理の後もメモリ（GPU）に残さない）."""
+        with self.lock:
+            self._depth_model = None
+
+    def close(self, timeout: float = 10.0):
         self.stop_recording()
         with self.lock:
             self.detector.close()
+            self._depth_model = None
             if self._depth_async is not None:
-                self._depth_async.close()
+                self._closed_estimators.append(self._depth_async)
                 self._depth_async = None
+            estimators, self._closed_estimators = self._closed_estimators, []
+        # 深度推定のスレッドが終わるのを待つ（ロックの外で．推定中ならそれが終わるまで）
+        deadline = time.monotonic() + timeout
+        for e in estimators:
+            if not e.close(max(0.0, deadline - time.monotonic())):
+                print("深度推定のスレッドが終わらないまま閉じます", file=sys.stderr, flush=True)
