@@ -98,6 +98,33 @@ def _person_json(q: Person) -> dict:
     return d
 
 
+class _JsonArrayWriter:
+    """JSON の配列を 1 要素ずつファイルへ書き足す（全フレーム分をメモリに溜めない）．
+    書き上がったファイルは json.dump(配列, indent=2) と同じ文字列になる."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._f = open(path, "w", encoding="utf-8")
+        self._count = 0
+
+    def append(self, item):
+        text = json.dumps(item, indent=2)
+        self._f.write(("[\n" if self._count == 0 else ",\n") + "\n".join("  " + line for line in text.split("\n")))
+        self._count += 1
+
+    def close(self):
+        if self._f.closed:
+            return
+        self._f.write("\n]" if self._count else "[]")
+        self._f.close()
+
+    def abandon(self):
+        """書きかけのファイルを閉じて消す."""
+        if not self._f.closed:
+            self._f.close()
+        self.path.unlink(missing_ok=True)
+
+
 class Recorder:
     def __init__(self, output_root: Path, stem: str, size: tuple[int, int], fps: float = 30.0,
                  multi_person: bool = False):
@@ -114,15 +141,39 @@ class Recorder:
         self.raw_url = root / "video_raw" / f"{stem}_raw.mp4"
         self.overlay_url = root / "video_overlay" / f"{stem}_overlay.mp4"
         self.skeleton_url = root / "video_skeleton" / f"{stem}_skeleton.mp4"
-        # 動画はフレーム間隔が一定でないため，公称 fps で書く（時刻は CSV の timestamp_ms が正）
-        self._raw = open_writer(self.raw_url, fps, size)
-        self._overlay = open_writer(self.overlay_url, fps, size)
-        self._skeleton = open_writer(self.skeleton_url, fps, size)
+        self.depth_on = False       # 深度推定を使ったか（Pipeline が設定する．1 人モードで {stem}_depth.json を書く）
+        # 途中で失敗したら，それまでに開いたものを閉じて，書きかけ（空）のファイルを消す
+        self._writers: list[tuple[cv2.VideoWriter, Path]] = []
+        self._files: list = []
+        self._json: list[_JsonArrayWriter] = []
+        try:
+            self._open(fps, size)
+        except BaseException:
+            self.discard()
+            raise
 
-        self._face_f = open(self.csv_dir / f"{stem}_face.csv", "w", newline="", encoding="utf-8")
-        self._hand_f = open(self.csv_dir / f"{stem}_hand.csv", "w", newline="", encoding="utf-8")
-        self._pose_f = open(self.csv_dir / f"{stem}_pose.csv", "w", newline="", encoding="utf-8")
-        self._metrics_f = open(self.csv_dir / f"{stem}_metrics.csv", "w", newline="", encoding="utf-8")
+    def _open(self, fps: float, size: tuple[int, int]):
+        stem = self.stem
+        # 動画はフレーム間隔が一定でないため，公称 fps で書く（時刻は CSV の timestamp_ms が正）
+        for name, url in (("_raw", self.raw_url), ("_overlay", self.overlay_url), ("_skeleton", self.skeleton_url)):
+            self._writers.append((open_writer(url, fps, size), url))
+            setattr(self, name, self._writers[-1][0])
+
+        def open_csv(name: str):
+            path = self.csv_dir / f"{stem}_{name}.csv"
+            f = open(path, "w", newline="", encoding="utf-8")
+            self._files.append((f, path))
+            return f
+
+        def open_json(name: str) -> _JsonArrayWriter:
+            w = _JsonArrayWriter(self.json_dir / f"{stem}_{name}.json")
+            self._json.append(w)
+            return w
+
+        self._face_f = open_csv("face")
+        self._hand_f = open_csv("hand")
+        self._pose_f = open_csv("pose")
+        self._metrics_f = open_csv("metrics")
         self._face_w = csv.writer(self._face_f, lineterminator="\n")
         self._hand_w = csv.writer(self._hand_f, lineterminator="\n")
         self._pose_w = csv.writer(self._pose_f, lineterminator="\n")
@@ -133,12 +184,24 @@ class Recorder:
         self._pose_w.writerow(["frame", "timestamp_ms"]
                               + [f"lm_{i}_{c}" for i in range(POSE_COUNT) for c in ("x", "y", "z", "visibility")])
         self._metrics_w.writerow(["frame", "timestamp_ms"] + KINDS)
-        self._json_face: list = []
-        self._json_hand: list = []
-        self._json_pose: list = []
-        self._json_people: list = []
-        self._json_depth: list = []
-        self.depth_on = False       # 深度推定を使ったか（Pipeline が設定する．1 人モードで {stem}_depth.json を書く）
+        # JSON はフレームごとに書き足す（停止時にまとめて書かない）．depth.json は書くかどうかが停止時に決まる
+        # （depth_on は録画中に立つ）ので 1 人モードでは常に書き，使わなかったら停止時に消す
+        self._json_face = open_json("face")
+        self._json_hand = open_json("hand")
+        self._json_pose = open_json("pose")
+        self._json_people = open_json("people") if self.multi_person else None
+        self._json_depth = None if self.multi_person else open_json("depth")
+
+    def discard(self):
+        """書き出しをやめて，この Recorder が書いたファイルを消す（開始の失敗や，記録できたフレームが無いとき）."""
+        for w, url in self._writers:
+            w.release()
+            url.unlink(missing_ok=True)
+        for f, path in self._files:
+            f.close()
+            path.unlink(missing_ok=True)
+        for j in self._json:
+            j.abandon()
 
     def append(self, frame: Frame, background: np.ndarray | None, metrics: dict[str, float]):
         p = frame.person
@@ -172,23 +235,20 @@ class Recorder:
         self.frame_count += 1
 
     def finish(self):
-        for w in (self._raw, self._overlay, self._skeleton):
+        for w, _ in self._writers:
             w.release()
-        for f in (self._face_f, self._hand_f, self._pose_f, self._metrics_f):
+        for f, _ in self._files:
             f.close()
-        for name, data in (("face", self._json_face), ("hand", self._json_hand), ("pose", self._json_pose)):
-            with open(self.json_dir / f"{self.stem}_{name}.json", "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-        if self.multi_person:
-            with open(self.json_dir / f"{self.stem}_people.json", "w", encoding="utf-8") as f:
-                json.dump(self._json_people, f, indent=2)
-        depth_path = self.json_dir / f"{self.stem}_depth.json"
-        if not self.multi_person and self.depth_on:
-            with open(depth_path, "w", encoding="utf-8") as f:
-                json.dump(self._json_depth, f, indent=2)
+        for j in self._json:
+            if j is not self._json_depth:
+                j.close()
+        if self._json_depth is not None and self.depth_on:
+            self._json_depth.close()
         else:
-            # 同じ名前で深度なしに処理し直したとき，古い距離を再生しないように
-            depth_path.unlink(missing_ok=True)
+            # 深度推定を使わなかった（または複数人モード）．同じ名前で深度なしに処理し直したとき，古い距離を再生しないように
+            if self._json_depth is not None:
+                self._json_depth.abandon()
+            (self.json_dir / f"{self.stem}_depth.json").unlink(missing_ok=True)
 
     @property
     def output_paths(self) -> list[Path]:
