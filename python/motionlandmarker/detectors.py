@@ -84,13 +84,13 @@ _redownloaded: set[str] = set()
 
 
 def redownload_model(name: str) -> bool:
-    """作成に失敗したモデルを消して 1 回だけ取り直す（取り直したら True）．パッケージに同梱したモデルは消さない."""
+    """作成に失敗したモデルを 1 回だけ取り直して置き換える（取り直したら True）．パッケージに同梱したモデルは取り直さない．
+    ダウンロードに失敗したら今のファイルはそのまま残す（一時ファイルに落としてから置き換えるため）."""
     path = models_dir() / name
     if name not in MODELS or name in _redownloaded or path.parent == Path(__file__).resolve().parent.parent / "models":
         return False
     _redownloaded.add(name)
     print(f"{name} を読み込めないため取り直します", file=sys.stderr, flush=True)
-    path.unlink(missing_ok=True)
     _download(name, path)
     return True
 
@@ -143,9 +143,16 @@ def _create_holistic(delegate: str):
     path = model_path(name)     # ダウンロードの失敗はそのまま知らせる（取り直しの 1 回を使わない）
     try:
         return create()
-    except Exception:
-        # CPU でも作れないならモデルのファイルを疑い，消して 1 回だけ取り直す（GPU の失敗は CPU への切り替えで扱う）
-        if delegate == "gpu" or not redownload_model(name):
+    except Exception as e:
+        # CPU でも作れないならモデルのファイルを疑い，1 回だけ取り直す（GPU の失敗は CPU への切り替えで扱う）．
+        # 取り直せなければ（オフライン等）元の失敗を知らせる
+        if delegate == "gpu":
+            raise
+        try:
+            again = redownload_model(name)
+        except Exception:
+            raise e from None
+        if not again:
             raise
         return create()
 
