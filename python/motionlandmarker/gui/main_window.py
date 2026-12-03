@@ -281,6 +281,8 @@ class MainWindow(QMainWindow):
         # 複数人モード：人物番号ごとの履歴（毎フレーム全員分を積む．いない人は NaN）
         self.slot_histories = {s: M.History() for s in range(1, MAX_PEOPLE + 1)}
         self.inference_times: list[float] = []
+        self.last_accel = ""             # 状態表示：直近のフレームの演算装置と深度推定の状態（Processed から）
+        self.last_depth_status = ""
         self.recording = False
         self.saving_recording = False    # 録画を止めて，ワーカーで書き出しを閉じている最中
         self.closing = False
@@ -713,6 +715,7 @@ class MainWindow(QMainWindow):
             self._refresh_buttons()
         if self.recording:
             self.video.badge_tr = f"REC {res.recorded}"
+        self.last_accel, self.last_depth_status = res.accel, res.depth_status
         self._update_status()
 
     def _update_status(self):
@@ -722,8 +725,9 @@ class MainWindow(QMainWindow):
             self.status_label.setText("モードを切り替え中（モデルの読み込み）…")
         else:
             fps = len(self.inference_times) / 2.0
-            pipe = self.wt.worker.pipeline
-            extra = [a for a in (pipe.detector.accel, pipe.depth_status) if a]
+            # 演算装置と深度推定の状態はワーカーが処理したフレームの結果から（検出器をこのスレッドから読まない）
+            depth = self.last_depth_status if self.depth_check.isChecked() else ""
+            extra = [a for a in (self.last_accel, depth) if a]
             self.status_label.setText(f"MediaPipe {fps:.1f} fps" + (f"（{' · '.join(extra)}）" if extra else ""))
         self.status_label.setStyleSheet("")
 

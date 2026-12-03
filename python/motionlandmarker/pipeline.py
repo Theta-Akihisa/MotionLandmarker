@@ -31,6 +31,9 @@ class Processed:
     depth_view: "D.DepthView | None" = None                             # 1人モードで深度推定を使うときの深度の画像
     slot_metrics: dict[int, dict[str, float]] = field(default_factory=dict)   # 人物番号 -> 指標（複数人モード）
     recording_error: str | None = None           # このフレームで録画を始められなかったとき，その理由
+    # 状態表示用（GUI のスレッドから検出器を直接読まないように，処理したスレッドで作って渡す）
+    accel: str = ""                              # 使っている演算装置（例: "MediaPipe CPU · YOLO MPS"）
+    depth_status: str = ""                       # 深度推定の状態（例: "深度 160 ms"）
 
 
 class Pipeline:
@@ -196,8 +199,9 @@ class Pipeline:
                 self.recorder.depth_on |= self.depth_enabled    # 1 人モードの距離と肩幅（{stem}_depth.json）を書くか
                 self.recorder.append(frame, bgr, metrics)
             recorded = self.recorder.frame_count if self.recorder else 0
+            accel, depth_status = self.detector.accel, self.depth_status
         return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay,
-                         depth_view=depth_view, recording_error=recording_error)
+                         depth_view=depth_view, recording_error=recording_error, accel=accel, depth_status=depth_status)
 
     def start_recording(self, output_root: Path, stem: str, multi_person: bool = False):
         """録画を予約する．Recorder は次に処理するフレームで，そのフレームのサイズで作る
