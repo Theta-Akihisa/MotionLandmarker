@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import sys
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import cv2
@@ -54,12 +55,44 @@ def models_dir() -> Path:
     return d
 
 
+def _model_ok(path: Path) -> bool:
+    """モデルのファイルが揃っているか（.task は zip なので，途中で切れたファイルは zip として読めない）."""
+    return path.exists() and (path.suffix != ".task" or zipfile.is_zipfile(path))
+
+
+def _download(name: str, path: Path):
+    """一時ファイルに落としてから置き換える（ダウンロードが途中で切れても壊れたファイルを残さない）."""
+    print(f"downloading {name}...", file=sys.stderr, flush=True)
+    tmp = path.with_name(path.name + ".part")
+    try:
+        urllib.request.urlretrieve(MODELS[name], tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def model_path(name: str) -> str:
     path = models_dir() / name
-    if not path.exists() and name in MODELS:
-        print(f"downloading {name}...", file=sys.stderr, flush=True)
-        urllib.request.urlretrieve(MODELS[name], path)
+    if name in MODELS and not _model_ok(path):
+        if path.exists():
+            print(f"{name} が壊れているため取り直します", file=sys.stderr, flush=True)
+        _download(name, path)
     return str(path)
+
+
+_redownloaded: set[str] = set()
+
+
+def redownload_model(name: str) -> bool:
+    """作成に失敗したモデルを消して 1 回だけ取り直す（取り直したら True）．パッケージに同梱したモデルは消さない."""
+    path = models_dir() / name
+    if name not in MODELS or name in _redownloaded or path.parent == Path(__file__).resolve().parent.parent / "models":
+        return False
+    _redownloaded.add(name)
+    print(f"{name} を読み込めないため取り直します", file=sys.stderr, flush=True)
+    path.unlink(missing_ok=True)
+    _download(name, path)
+    return True
 
 
 def _arr(lms, with_vis: bool) -> np.ndarray:
@@ -99,10 +132,22 @@ def _gpu_failed(e: Exception):
 def _create_holistic(delegate: str):
     mp, BaseOptions, vision = _mp()
     d = BaseOptions.Delegate.GPU if delegate == "gpu" else BaseOptions.Delegate.CPU
-    return vision.HolisticLandmarker.create_from_options(vision.HolisticLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=model_path("holistic_landmarker.task"), delegate=d),
-        running_mode=vision.RunningMode.VIDEO,
-    ))
+    name = "holistic_landmarker.task"
+
+    def create():
+        return vision.HolisticLandmarker.create_from_options(vision.HolisticLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=path, delegate=d),
+            running_mode=vision.RunningMode.VIDEO,
+        ))
+
+    path = model_path(name)     # ダウンロードの失敗はそのまま知らせる（取り直しの 1 回を使わない）
+    try:
+        return create()
+    except Exception:
+        # CPU でも作れないならモデルのファイルを疑い，消して 1 回だけ取り直す（GPU の失敗は CPU への切り替えで扱う）
+        if delegate == "gpu" or not redownload_model(name):
+            raise
+        return create()
 
 
 class Holistic:
