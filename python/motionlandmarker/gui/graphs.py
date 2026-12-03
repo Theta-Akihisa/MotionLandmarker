@@ -129,7 +129,8 @@ class ChartWidget(QWidget):
                 self.legend_values[k].setText("--")
                 continue
             vv = v[sel] if stride > 1 else v
-            lo, hi = M.Y_RANGE[k]
+            # 正規化した指標（複数人モード）は縦軸の範囲が違う（肩幅単位）．古い範囲で切ると値が端に張り付く
+            lo, hi = ({**M.Y_RANGE, **M.NORM_Y_RANGE} if self.normalized else M.Y_RANGE)[k]
             curve.setData(times, np.clip(vv, lo, hi))
             last = v[-1]
             self.legend_values[k].setText("--" if np.isnan(last) else f"{last:.2f}")
