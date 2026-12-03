@@ -31,6 +31,10 @@ Protocol (binary stdin / text stdout):
              "depth_range"  : [近 m, 遠 m]（色の範囲．有効な画素の深度の 2〜98 パーセンタイル．小数 2 桁）
              新しい深度マップが無いフレームには付けない（表示側は最後に受け取った画像を出し続ける）
   起動時に {"ready": true}，モード切り替え完了時に {"mode": 1|2} を出す．
+  モードの検出器を作れなかったとき（yolo11n.pt を取得できないなど）は元のモードのまま {"mode": 元, "error": 理由} を返す．
+  1 フレームの処理に失敗したときも必ず 1 行返す：{"t": ts, 空の人物（複数人モードは "people": [] も）, "error": 理由}．
+  失敗が MAX_CONSECUTIVE_ERRORS フレーム続いたら終了する（終了コード 1）．
+  出力は必ず有限の数値だけの JSON にする（NaN・無限大を含むランドマークの部位は未検出 [] にする）．
 
 1人モードは Holistic Landmarker．複数人モードは YOLO（yolo11n）で人物の枠を検出・追跡し，
 人物ごとに切り出して Holistic Landmarker を適用する（出力形式は1人モードと同じ）．
@@ -68,6 +72,8 @@ DEPTH_ON, DEPTH_SYNC, DEPTH_SINGLE_MASK, DEPTH_PREVIEW = 1, 2, 4, 8
 DEPTH_BITS = 16             # 制御メッセージの値は DEPTH_CONTROL 〜 DEPTH_CONTROL + DEPTH_BITS - 1
 # 深度マップが古いフレームでも，前回の距離と肩幅を使い続けるフレーム数（Python 版と同じ）
 GEOMETRY_HOLD_FRAMES = 150
+# 1 フレームの処理の失敗がこれだけ続いたら終了する（1 回の失敗では止めず，空の結果を返して続ける）
+MAX_CONSECUTIVE_ERRORS = 30
 
 
 def model_path(name: str) -> str:
@@ -78,15 +84,56 @@ def model_path(name: str) -> str:
     os.makedirs(support, exist_ok=True)
     path = os.path.join(support, name)
     if not os.path.exists(path) and name in MODELS:
-        print(f"downloading {name}...", file=sys.stderr, flush=True)
-        urllib.request.urlretrieve(MODELS[name], path)
+        download(MODELS[name], path)
     return path   # MODELS に無いもの（YOLO の重み）は呼び出し側がダウンロードする
 
 
+def download(url: str, path: str) -> None:
+    """url を path に保存する．同じディレクトリの一時ファイルに落としてから置き換えるので，途中で切れても
+    壊れたファイルが path に残らない."""
+    print(f"downloading {os.path.basename(path)}...", file=sys.stderr, flush=True)
+    tmp = f"{path}.part{os.getpid()}"
+    try:
+        urllib.request.urlretrieve(url, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def load_model(name: str, create):
+    """create(重みのパス) でモデルを作る．アプリが取得した重み（Application Support）が読めなければ
+    （以前の版で途中まで落とした壊れたファイルなど）消して取り直し，もう 1 度だけ試す."""
+    path = model_path(name)
+    try:
+        return create(path)
+    except Exception as e:
+        support = os.path.expanduser("~/Library/Application Support/MotionLandmarker/models")
+        if os.path.dirname(os.path.abspath(path)) != os.path.abspath(support) or not os.path.exists(path):
+            raise
+        print(f"{name} を読み込めないので取り直します: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        os.remove(path)
+        return create(model_path(name))
+
+
+def landmark_list(lms, with_vis: bool, fx=lambda v: v, fy=lambda v: v, fz=lambda v: v):
+    """ランドマーク → [[x, y, z(, vis)]...]．座標に NaN・無限大が 1 つでもあれば，その部位は未検出（[]）にする
+    （JSON に書けず，呼び出し側は点の数で検出の有無を見るため）．visibility は無い・有限でなければ 0."""
+    out = []
+    for l in lms:
+        x, y, z = fx(l.x), fy(l.y), fz(l.z)
+        if x is None or y is None or z is None or not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return []
+        row = [float(x), float(y), float(z)]
+        if with_vis:
+            v = l.visibility
+            row.append(float(v) if v is not None and math.isfinite(v) else 0.0)
+        out.append(row)
+    return out
+
+
 def norm(lms, with_vis: bool):
-    if with_vis:
-        return [[l.x, l.y, l.z, l.visibility or 0.0] for l in lms]
-    return [[l.x, l.y, l.z] for l in lms]
+    return landmark_list(lms, with_vis)
 
 
 def empty_person():
@@ -131,10 +178,7 @@ class SingleDetector:
     PREV_POSE_FRAMES = 5        # これより前に見つけた姿勢は塗りつぶしに使わない（見失った後に別の人を守らないように）
 
     def __init__(self):
-        self.lm = vision.HolisticLandmarker.create_from_options(vision.HolisticLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=model_path("holistic_landmarker.task")),
-            running_mode=vision.RunningMode.VIDEO,
-        ))
+        self.lm = create_holistic()
         self.frame_no = 0
         self.prev = None        # 直前の（姿勢 (33, 4)，手の点 (N, 2)，フレーム）
         self.geometry = None    # （距離 m，肩幅 m，求めたフレーム）
@@ -204,7 +248,7 @@ class MultiDetector:
         from ultralytics import YOLO
         import torch
         self.device = "mps" if torch.backends.mps.is_available() else "cpu"
-        self.yolo = YOLO(model_path("yolo11n.pt"))
+        self.yolo = load_model("yolo11n.pt", YOLO)
         self.holistics = {}   # track_id -> (HolisticLandmarker, last_seen_frame)
         # 深度推定で求めた追跡 ID ごとの（距離 m，肩幅 m，求めたフレーム）．深度マップが古いフレームでも
         # GEOMETRY_HOLD_FRAMES の間は使い続ける（距離はゆっくりしか変わらず，表示が点滅しないように）
@@ -217,11 +261,7 @@ class MultiDetector:
     def _holistic(self, track_id):
         entry = self.holistics.get(track_id)
         if entry is None:
-            lm = vision.HolisticLandmarker.create_from_options(vision.HolisticLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=model_path("holistic_landmarker.task")),
-                running_mode=vision.RunningMode.VIDEO,
-            ))
-            entry = [lm, self.frame_no]
+            entry = [create_holistic(), self.frame_no]
             self.holistics[track_id] = entry
         entry[1] = self.frame_no
         return entry[0]
@@ -290,12 +330,12 @@ class MultiDetector:
 
                 def to_full(lms, with_vis):
                     # z は x と同じ尺度（キャンバス幅基準）なので同じ比で直す
-                    if with_vis:
-                        return [[ox + l.x * kx, oy + l.y * ky, l.z * kx, l.visibility or 0.0] for l in lms]
-                    return [[ox + l.x * kx, oy + l.y * ky, l.z * kx] for l in lms]
+                    return landmark_list(lms, with_vis, lambda x: ox + x * kx, lambda y: oy + y * ky, lambda z: z * kx)
 
                 p = empty_person()
                 p["pose"] = to_full(r.pose_landmarks, True)
+                if len(p["pose"]) != 33:
+                    continue        # 座標が有限でない姿勢は未検出として扱う
                 p["pose_world"] = norm(r.pose_world_landmarks, False)
                 p["face"] = to_full(r.face_landmarks, False)
                 p["lh"] = to_full(r.left_hand_landmarks, False)
@@ -448,23 +488,60 @@ class DepthRunner:
             self.estimator = None
 
 
+def create_holistic():
+    return load_model("holistic_landmarker.task", lambda path: vision.HolisticLandmarker.create_from_options(
+        vision.HolisticLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=path),
+            running_mode=vision.RunningMode.VIDEO,
+        )))
+
+
 def create_detector(mode):
     return MultiDetector() if mode == MODE_MULTI else SingleDetector()
 
 
-def main() -> None:
+def dumps(obj) -> str:
+    """1 行の JSON（NaN・無限大は書かない．あれば ValueError）."""
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False)
+
+
+def error_text(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"
+
+
+def main() -> int:
     # プロトコル用の標準出力を確保し，ライブラリ（ultralytics など）の print は標準エラーへ逃がす
     out = sys.stdout
     sys.stdout = sys.stderr
     os.environ.setdefault("YOLO_VERBOSE", "False")
+    depth = DepthRunner()
+    try:
+        return serve(sys.stdin.buffer, out, depth)
+    except BrokenPipeError:
+        return 0    # アプリが先に終わった（標準出力の読み手がいない）
+    finally:
+        depth.close()
+
+
+def serve(stdin, out, depth) -> int:
+    """プロトコルの処理（標準入力が閉じるまで）．続けて失敗して止めたときは 1 を返す."""
     mode = MODE_SINGLE
     detector = create_detector(mode)
-    depth = DepthRunner()
-    stdin = sys.stdin.buffer
-    out.write(json.dumps({"ready": True}) + "\n")
-    out.flush()
+
+    def reply(obj: dict):
+        try:
+            line = dumps(obj)
+        except ValueError as e:       # NaN・無限大（ここには来ないはず）．応答の種類は保って読める形で返す
+            print("応答を JSON にできません:", error_text(e), file=sys.stderr, flush=True)
+            kind = next(iter(obj))
+            line = dumps({kind: obj[kind] if kind == "mode" else {"on": False}, "error": error_text(e)})
+        out.write(line + "\n")
+        out.flush()
+
+    reply({"ready": True})
 
     last_ts = -1
+    errors = 0      # 続けて失敗したフレーム数
     # VIDEO モードは前フレームの状態を持ち越すため，入力画像のサイズが変わると落ちる．
     # サイズが変わったら検出器を作り直す．
     last_shape = None
@@ -478,25 +555,40 @@ def main() -> None:
             if DEPTH_CONTROL <= int(ts) < DEPTH_CONTROL + DEPTH_BITS:
                 # 制御メッセージ：深度推定の設定
                 bits = int(ts) - DEPTH_CONTROL
-                reply = depth.configure(bool(bits & DEPTH_ON), bool(bits & DEPTH_SYNC), bool(bits & DEPTH_SINGLE_MASK),
+                try:
+                    r = depth.configure(bool(bits & DEPTH_ON), bool(bits & DEPTH_SYNC), bool(bits & DEPTH_SINGLE_MASK),
                                         bool(bits & DEPTH_PREVIEW))
+                except Exception as e:      # 応答は必ず返す（深度なしで続ける）
+                    print("深度推定の設定に失敗しました:", error_text(e), file=sys.stderr, flush=True)
+                    try:
+                        depth.configure(False, False, False)
+                    except Exception:
+                        pass
+                    depth.error = error_text(e)
+                    r = {"depth": depth.status()}
                 if not depth.on:
                     detector.clear_geometry()   # 深度推定をやめたら，覚えている距離と肩幅を捨てる
-                print(f"depth -> {reply['depth']}", file=sys.stderr, flush=True)
-                out.write(json.dumps(reply) + "\n")
-                out.flush()
+                print(f"depth -> {r['depth']}", file=sys.stderr, flush=True)
+                reply(r)
                 continue
-            # 制御メッセージ：モード切り替え
+            # 制御メッセージ：モード切り替え．新しい検出器を作れてから古い方を閉じる（作れなければ元のモードのまま）
             new_mode = int(ts)
+            error = None
             if new_mode in (MODE_SINGLE, MODE_MULTI) and new_mode != mode:
                 print(f"switching mode {mode} -> {new_mode}", file=sys.stderr, flush=True)
-                detector.close()
-                mode = new_mode
-                detector = create_detector(mode)
-                last_shape = None
-                depth.previewed = None      # 1 人モードに戻ったら，今の深度マップからも深度の画像を作る
-            out.write(json.dumps({"mode": mode}) + "\n")
-            out.flush()
+                try:
+                    new_detector = create_detector(new_mode)
+                except Exception as e:
+                    error = error_text(e)
+                    print(f"モード {new_mode} の検出器を作れません（モード {mode} のまま）:", error,
+                          file=sys.stderr, flush=True)
+                else:
+                    detector.close()
+                    detector = new_detector
+                    mode = new_mode
+                    last_shape = None
+                    depth.previewed = None      # 1 人モードに戻ったら，今の深度マップからも深度の画像を作る
+            reply({"mode": mode} if error is None else {"mode": mode, "error": error})
             continue
 
         payload = stdin.read(length)
@@ -504,34 +596,45 @@ def main() -> None:
             break
         ts = max(int(ts), last_ts + 1)  # VIDEO mode requires monotonic timestamps
         last_ts = ts
-        bgr = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR)
-        if bgr is None:
-            # 復号できないフレームでも必ず 1 行返す（呼び出し側が結果を待っているため）
-            out.write(json.dumps({"t": ts, **empty_person()}, separators=(",", ":")) + "\n")
-            out.flush()
-            continue
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        if last_shape is not None and rgb.shape[:2] != last_shape:
-            print(f"input size changed {last_shape} -> {rgb.shape[:2]}; recreating detector",
-                  file=sys.stderr, flush=True)
-            detector.close()
-            detector = create_detector(mode)
-        last_shape = rgb.shape[:2]
-        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        dm = depth.depth_for(bgr, ts, mode == MODE_MULTI)
-        center, others = detector.detect(image, ts, dm, depth.single_mask)
-        result = {"t": ts, **center}
-        if mode == MODE_MULTI:
-            result["people"] = others
-            depth.needed = D.crops_overlap([p["bbox"] for p in ([center] if center.get("bbox") else []) + others])
-        if depth.on:
-            result["depth"] = depth.status()
-            if mode == MODE_SINGLE:
-                result.update(depth.preview_for(dm))
-        out.write(json.dumps(result, separators=(",", ":")) + "\n")
+        try:
+            bgr = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None:
+                # 復号できないフレームでも必ず 1 行返す（呼び出し側が結果を待っているため）
+                line = dumps({"t": ts, **empty_person()})
+            else:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                if last_shape is not None and rgb.shape[:2] != last_shape:
+                    print(f"input size changed {last_shape} -> {rgb.shape[:2]}; recreating detector",
+                          file=sys.stderr, flush=True)
+                    new_detector = create_detector(mode)    # 作れてから古い方を閉じる（作れなければ古い方のまま）
+                    detector.close()
+                    detector = new_detector
+                last_shape = rgb.shape[:2]
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                dm = depth.depth_for(bgr, ts, mode == MODE_MULTI)
+                center, others = detector.detect(image, ts, dm, depth.single_mask)
+                result = {"t": ts, **center}
+                if mode == MODE_MULTI:
+                    result["people"] = others
+                    depth.needed = D.crops_overlap([p["bbox"] for p in ([center] if center.get("bbox") else []) + others])
+                if depth.on:
+                    result["depth"] = depth.status()
+                    if mode == MODE_SINGLE:
+                        result.update(depth.preview_for(dm))
+                line = dumps(result)
+            errors = 0
+        except Exception as e:
+            # 1 フレームの失敗では止めない．呼び出し側が結果を待っているので，必ず空の結果を 1 行返す
+            errors += 1
+            print(f"フレーム {ts} の処理に失敗しました（{errors} 回続けて）:", error_text(e), file=sys.stderr, flush=True)
+            line = dumps({"t": ts, **empty_person(), "error": error_text(e)})
+        out.write(line + "\n")
         out.flush()
-    depth.close()
+        if errors >= MAX_CONSECUTIVE_ERRORS:
+            print(f"{errors} フレーム続けて失敗したので終了します", file=sys.stderr, flush=True)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
