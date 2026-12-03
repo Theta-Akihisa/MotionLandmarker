@@ -112,8 +112,19 @@ def load_model(name: str, create):
         if os.path.dirname(os.path.abspath(path)) != os.path.abspath(support) or not os.path.exists(path):
             raise
         print(f"{name} を読み込めないので取り直します: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-        os.remove(path)
-        return create(model_path(name))
+        # 壊れていたのではない（取り直しても読めない・オフラインで取れない）ときに重みを失わないよう，脇に退けておき，
+        # 取り直して読めなければ戻す
+        aside = f"{path}.bad{os.getpid()}"
+        os.replace(path, aside)
+        try:
+            model = create(model_path(name))
+        except Exception:
+            if os.path.exists(path):
+                os.remove(path)
+            os.replace(aside, path)
+            raise
+        os.remove(aside)
+        return model
 
 
 def landmark_list(lms, with_vis: bool, fx=lambda v: v, fy=lambda v: v, fz=lambda v: v):

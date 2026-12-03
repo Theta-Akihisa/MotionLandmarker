@@ -66,7 +66,9 @@ final class AppState {
     @ObservationIgnored private var applyingSidecarMode = false
 
     /// 今の人数モードをサイドカーへ送る（通し番号を付ける．応答は launch の onModeReply）
+    /// サイドカーが準備できていなければ送らない（応答が来ないので切り替え中のまま残る．準備ができたら onReady が今のモードを送る）
     private func requestPersonMode(_ pipeline: LandmarkPipeline) {
+        guard sidecarState == .ready else { return }
         modeRequestSeq += 1
         isSwitchingPersonMode = true
         pipeline.setPersonMode(personMode.sidecarMode, seq: modeRequestSeq)

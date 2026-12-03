@@ -240,7 +240,8 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     private struct InFlight {
         let kind: RequestKind
         let timestampMs: Int
-        let deadline: Date
+        /// 期限（ProcessInfo.systemUptime．スリープ中は進まないので，スリープから戻った直後に動いているサイドカーを止めない）
+        let deadline: TimeInterval
     }
 
     var onResult: (@Sendable (LandmarkFrame) -> Void)? {
@@ -386,7 +387,7 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     /// 送った要求が期限を過ぎていたら，サイドカーが止まったとみなして終了させる（1 回だけ）
     private func expireIfNeeded() {
         lock.lock()
-        guard let f = inFlight, running, !timedOut, Date() > f.deadline else { lock.unlock(); return }
+        guard let f = inFlight, running, !timedOut, ProcessInfo.processInfo.systemUptime > f.deadline else { lock.unlock(); return }
         timedOut = true
         let what: String
         switch f.kind {
@@ -408,7 +409,7 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         expireIfNeeded()
         lock.lock(); defer { lock.unlock() }
         guard running, ready, inFlight == nil else { return false }
-        inFlight = InFlight(kind: kind, timestampMs: timestampMs, deadline: Date().addingTimeInterval(deadline))
+        inFlight = InFlight(kind: kind, timestampMs: timestampMs, deadline: ProcessInfo.processInfo.systemUptime + deadline)
         // 誰も isBusy を見ていなくても（動画の処理で結果を待っている間など）期限で確かめる
         DispatchQueue.global().asyncAfter(deadline: .now() + deadline + 0.05) { [weak self] in self?.expireIfNeeded() }
         return true
@@ -472,29 +473,30 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         line.starts(with: Data(#"{"t":"#.utf8))
     }
 
+    /// 応答を受け取った：コールバックを呼んでから推論中を解除する（解除を先にすると，空くのを待っていた側が
+    /// 次の要求を送ってからこの応答が届き，取り違えることがある）
+    private func finish(_ callback: () -> Void) {
+        callback()
+        lock.lock(); inFlight = nil; lock.unlock()
+    }
+
     private func handle(line: Data) {
         if let frame = LandmarkFrame(jsonLine: line) {
-            lock.lock(); inFlight = nil; lock.unlock()
-            onResult?(frame)
+            finish { onResult?(frame) }
         } else if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
             if obj["ready"] as? Bool == true {
                 lock.lock(); ready = true; inFlight = nil; lock.unlock()
                 onReady?()
             } else if let m = obj["mode"] as? Int {
-                lock.lock(); inFlight = nil; lock.unlock()
-                onMode?(m, obj["error"] as? String)
+                finish { onMode?(m, obj["error"] as? String) }
             } else if obj["depth"] != nil {
-                lock.lock(); inFlight = nil; lock.unlock()
-                onDepth?(DepthStatus(json: obj["depth"]) ?? DepthStatus(state: .off, error: "応答を読めません"))
+                finish { onDepth?(DepthStatus(json: obj["depth"]) ?? DepthStatus(state: .off, error: "応答を読めません")) }
             }
         } else if Self.looksLikeFrameResult(line) {
             // フレームの結果なのに読めない行（以前の版のサイドカーの NaN など）。結果を待っている側が止まらないよう，
             // 送ったフレームを未検出として渡す
-            lock.lock()
-            let f = inFlight
-            if f?.kind == .frame { inFlight = nil }
-            lock.unlock()
-            if let f, f.kind == .frame { onResult?(LandmarkFrame.empty(timestampMs: f.timestampMs)) }
+            let f = locked { inFlight }
+            if let f, f.kind == .frame { finish { onResult?(LandmarkFrame.empty(timestampMs: f.timestampMs)) } }
         }
     }
 }
