@@ -219,9 +219,160 @@ nonisolated enum SelfCheck {
 
         if let fixturePath { checkNormalizeFixture(fixturePath, check) }
         checkDepth(check)
+        checkSidecarReplies(check)
+        checkStreamingJSON(check)
+        checkRecorderOutput(check)
 
         print(failures == 0 ? "all logic checks passed" : "\(failures) check(s) failed")
         return failures == 0 ? 0 : 1
+    }
+
+    /// サイドカーの応答の扱い：モードの応答と要求の通し番号の照合，読めない・有限でない結果の行
+    private static func checkSidecarReplies(_ check: (Bool, String) -> Void) {
+        // 送った順に応答が来る。最後の要求への応答だけを採用する
+        var order = ControlReplyOrder()
+        order.didSend(1)
+        order.didSend(2)
+        let r1 = order.reply(), r2 = order.reply()
+        check(r1 == 1 && r2 == 2 && order.reply() == nil, "応答：送った順に要求の番号を返す（無ければ nil）")
+        check(!ControlReplyOrder.isCurrent(reply: r1, latest: 2) && ControlReplyOrder.isCurrent(reply: r2, latest: 2)
+              && !ControlReplyOrder.isCurrent(reply: nil, latest: 2), "応答：最後の要求への応答だけを採用する")
+        order.didSend(3)
+        order.didSend(4)
+        order.cancel(4)             // 送れなかった要求は取り消す
+        check(order.reply() == 3 && order.reply() == nil, "応答：送れなかった要求は数えない")
+        // 結果の行：読めない（以前の版の NaN など）が "t" で始まる行は，フレームの結果として扱う（待っている側を止めない）
+        let nanLine = Data(#"{"t":12,"pose":[[NaN,0.1,0.2,1.0]],"face":[]}"#.utf8)
+        check(LandmarkFrame(jsonLine: nanLine) == nil && LandmarkerClient.looksLikeFrameResult(nanLine),
+              "応答：NaN を含む結果の行は読めないが，フレームの結果の行と分かる")
+        check(!LandmarkerClient.looksLikeFrameResult(Data(#"{"mode":2,"error":"x"}"#.utf8))
+              && !LandmarkerClient.looksLikeFrameResult(Data(#"{"depth":{"on":false}}"#.utf8)),
+              "応答：モード・深度推定の応答はフレームの結果の行ではない")
+        let short = Data(#"{"t":3,"pose":[[0.1,0.2]],"lh":[[0.1,0.2,0.3]],"rh":[[0.1,0.2,0.3],[0.4]]}"#.utf8)
+        let f = LandmarkFrame(jsonLine: short)
+        check(f?.pose.isEmpty == true && f?.leftHand.count == 1 && f?.rightHand.isEmpty == true,
+              "応答：座標の足りない点がある部位は未検出（空）にする（落ちない）")
+        check(LandmarkFrame(jsonLine: Data(#"{"t":3,"pose":[[1e400,0.2,0.3]]}"#.utf8))?.pose.isEmpty ?? true,
+              "応答：有限でない座標は読まない（行ごと読まないか，部位を空にする）")
+        if let err = LandmarkFrame(jsonLine: Data(#"{"t":4,"pose":[],"face":[],"lh":[],"rh":[],"error":"RuntimeError: x"}"#.utf8)) {
+            check(err.timestampMs == 4 && err.pose.isEmpty, "応答：失敗したフレームの結果（error 付きの空の結果）を読む")
+        } else {
+            check(false, "応答：失敗したフレームの結果を読めない")
+        }
+        let syncReply = DepthStatus(json: ["on": true, "sync": true, "state": "ready"])
+        check(syncReply?.sync == true && DepthStatus(json: ["on": false, "error": "x"])?.sync == nil,
+              "深度：応答の sync を読む（無ければ nil）")
+    }
+
+    /// 逐次書き出しの JSON（JSONArrayFileWriter）が，以前のまとめ書き（LandmarkJSON.write）と同じ内容になるか
+    private static func checkStreamingJSON(_ check: (Bool, String) -> Void) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("ml_json_selftest_\(getpid())")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        func frame(_ i: Int) -> LandmarkFrame {
+            var f = LandmarkFrame.empty(timestampMs: 33 * i)
+            if i % 2 == 0 {
+                f.pose = (0..<LandmarkFrame.poseCount).map { k in Landmark(x: 0.5 + Double(k) * 0.001, y: 0.25, z: -0.1, visibility: 0.9) }
+                f.poseWorld = f.pose
+                f.leftHand = (0..<LandmarkFrame.handCount).map { _ in Landmark(x: 0.1, y: 0.2, z: 0.3) }
+                f.slot = 1
+                f.bbox = CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4)
+                f.distanceM = 2.345_67
+            }
+            return f
+        }
+        for n in [0, 1, 5] {
+            var face: [[String: Any]] = [], hand: [[String: Any]] = [], pose: [[String: Any]] = [], people: [[String: Any]] = []
+            let streamed = dir.appendingPathComponent("people_\(n).json")
+            let old = dir.appendingPathComponent("people_old_\(n).json")
+            guard let w = try? JSONArrayFileWriter(url: streamed) else { check(false, "JSON：逐次書き出しを開けない"); return }
+            for i in 0..<n {
+                LandmarkJSON.append(frameIndex: i, frame: frame(i), face: &face, hand: &hand, pose: &pose)
+                LandmarkJSON.appendPeople(frameIndex: i, frame: frame(i), into: &people)
+                w.append(LandmarkJSON.peopleRow(frameIndex: i, frame: frame(i)))
+            }
+            let closed = (try? w.close()) != nil
+            try? LandmarkJSON.write(people, to: old)
+            let a = (try? Data(contentsOf: streamed)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? NSArray
+            let b = (try? Data(contentsOf: old)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? NSArray
+            check(closed && a != nil && a == b && a?.count == n, "JSON：逐次書き出しはまとめ書きと同じ内容（\(n) 要素）")
+        }
+        // JSON にできない要素（NaN）は落ちずにエラーになる
+        let bad = dir.appendingPathComponent("bad.json")
+        if let w = try? JSONArrayFileWriter(url: bad) {
+            w.append(["x": 1.0])
+            w.append(["x": Double.nan])
+            let threw = (try? w.close()) == nil
+            let parsed = (try? Data(contentsOf: bad)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [Any]
+            check(threw && parsed?.count == 2, "JSON：有限でない数値は書かずにエラーにする（ファイルは JSON のまま）")
+        }
+    }
+
+    /// 録画（LandmarkRecorder）の JSON を逐次書き出しにしても，以前と同じ内容・同じファイルになるか（一時ディレクトリに書く）
+    private static func checkRecorderOutput(_ check: (Bool, String) -> Void) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ml_recorder_selftest_\(getpid())")
+        defer { try? fm.removeItem(at: root) }
+        func frame(_ i: Int, depth: Bool) -> LandmarkFrame {
+            var f = LandmarkFrame.empty(timestampMs: 1000 + 33 * i)
+            if i != 1 {
+                f.pose = (0..<LandmarkFrame.poseCount).map { k in Landmark(x: 0.4 + Double(k) * 0.002, y: 0.3, z: 0.01, visibility: 0.8) }
+                f.poseWorld = f.pose
+                f.face = (0..<LandmarkFrame.faceCount).map { _ in Landmark(x: 0.5, y: 0.2, z: 0) }
+                f.rightHand = (0..<LandmarkFrame.handCount).map { _ in Landmark(x: 0.6, y: 0.5, z: 0.02) }
+                f.slot = 1
+                f.bbox = CGRect(x: 0.2, y: 0.1, width: 0.4, height: 0.8)
+            }
+            if depth {
+                f.depthStatus = DepthStatus(state: .ready, ms: 100)
+                f.distanceM = i == 2 ? nil : 2.0 + Double(i) * 0.01
+                f.shoulderM = 0.4
+            }
+            return f
+        }
+        func load(_ url: URL) -> NSArray? {
+            (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? NSArray
+        }
+        for (multi, depth) in [(false, true), (false, false), (true, false)] {
+            let stem = "rec_\(multi ? "multi" : "single")_\(depth ? "depth" : "plain")"
+            let jsonDir = root.appendingPathComponent("json").appendingPathComponent(stem)
+            let depthURL = jsonDir.appendingPathComponent(DepthJSON.fileName(stem: stem))
+            // 深度なしで処理し直したときに消すべき古い depth.json
+            try? fm.createDirectory(at: jsonDir, withIntermediateDirectories: true)
+            try? Data("[]".utf8).write(to: depthURL)
+            guard let r = try? LandmarkRecorder(outputRoot: root, stem: stem, size: CGSize(width: 64, height: 48),
+                                                multiPerson: multi) else {
+                check(false, "録画：レコーダーを作れない"); continue
+            }
+            var face: [[String: Any]] = [], hand: [[String: Any]] = [], pose: [[String: Any]] = []
+            var people: [[String: Any]] = [], depthRows: [[String: Any]] = []
+            for i in 0..<4 {
+                let f = frame(i, depth: depth)
+                r.append(f, background: nil, metrics: [:])
+                LandmarkJSON.append(frameIndex: i, frame: f, face: &face, hand: &hand, pose: &pose)
+                LandmarkJSON.appendPeople(frameIndex: i, frame: f, into: &people)
+                depthRows.append(DepthJSON.row(frameIndex: i, timestampMs: f.timestampMs, distance: f.distanceM, shoulder: f.shoulderM))
+            }
+            let done = DispatchSemaphore(value: 0)
+            let box = ErrorHolder()
+            r.finish { e in box.error = e; done.signal() }
+            done.wait()
+            func same(_ name: String, _ rows: [[String: Any]]) -> Bool {
+                load(jsonDir.appendingPathComponent("\(stem)_\(name).json")) == (rows as NSArray)
+            }
+            let partials = ((try? fm.contentsOfDirectory(atPath: jsonDir.path)) ?? []).filter { $0.hasSuffix(".partial") }
+            var ok = box.error == nil && same("face", face) && same("hand", hand) && same("pose", pose) && partials.isEmpty
+            ok = ok && (multi ? same("people", people) : !fm.fileExists(atPath: jsonDir.appendingPathComponent("\(stem)_people.json").path))
+            ok = ok && (depth ? load(depthURL) == (depthRows as NSArray) : !fm.fileExists(atPath: depthURL.path))
+            check(ok, "録画：JSON を逐次書き出しても以前と同じ内容（\(multi ? "複数人" : "1 人")・深度\(depth ? "あり" : "なし")）")
+            let csv = (try? String(contentsOf: root.appendingPathComponent("csv/\(stem)/\(stem)_pose.csv"), encoding: .utf8)) ?? ""
+            check(csv.split(separator: "\n").count == 5, "録画：CSV は見出し＋フレーム数の行")
+        }
+    }
+
+    private final class ErrorHolder: @unchecked Sendable {
+        var error: Error?
     }
 
     /// 正規化（PoseNormalizer）と人物ごとの指標を Python 版の結果（scripts/make_normalize_fixture.py が書く
@@ -597,7 +748,11 @@ nonisolated enum SelfCheck {
         let client = LandmarkerClient()
         let ready = DispatchSemaphore(value: 0)
         client.onReady = { ready.signal() }
-        client.onExit = { code, log in if code != 0 { print("sidecar exited \(code)\n\(log)") } }
+        let exited = DispatchSemaphore(value: 0)
+        client.onExit = { code, log in
+            if code != 0 { print("sidecar exited \(code)\n\(log)") }
+            exited.signal()
+        }
         let pipeline = LandmarkPipeline(client: client)
         // 環境変数 ML_IMPORT_DEPTH=1 で深度推定を使って処理する（アプリの「深度（研究用）」をオンにしたのと同じ．
         // 依存関係が無ければ uv sync --extra depth で入れる）。1 人モードの塗りつぶし（ML_IMPORT_DEPTH_MASK=1）は使わない。
@@ -643,7 +798,7 @@ nonisolated enum SelfCheck {
         let multi = ProcessInfo.processInfo.environment["ML_PERSON_MODE"] == "2"
         if multi {
             let switched = DispatchSemaphore(value: 0)
-            client.onMode = { m in print("mode -> \(m)"); switched.signal() }
+            pipeline.onModeReply = { _, m, error in print("mode -> \(m)" + (error.map { " error=\($0)" } ?? "")); switched.signal() }
             pipeline.setPersonMode(2)
             guard switched.wait(timeout: .now() + 300) == .success else { print("mode switch timed out"); return 1 }
         }
@@ -655,7 +810,10 @@ nonisolated enum SelfCheck {
             print("imported stem=\(r.stem) frames=\(r.frames) skipped=\(r.skippedVideoFrames) overlay=\(r.overlayURL.path)"
                   + (r.depthNote.map { " depth_note=\($0)" } ?? ""))
         } catch {
-            print("import failed: \(error.localizedDescription)"); client.stop(); return 1
+            print("import failed: \(error.localizedDescription)")
+            // サイドカーが終了していれば，その標準エラーの末尾（onExit）を出してから終わる
+            if !client.isRunning { _ = exited.wait(timeout: .now() + 5) }
+            client.stop(); return 1
         }
         client.stop()
         return 0

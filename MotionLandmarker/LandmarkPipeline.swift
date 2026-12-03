@@ -10,6 +10,7 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 /// 複数人モードの 1 フレーム分の表示用データ（1 人モードでは空）
@@ -31,13 +32,35 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// サイドカーに送る画像の幅（高さはアスペクト比から）。ランドマークは正規化座標なので表示解像度に影響しない。
     static let inferenceWidth = 640
 
+    typealias FrameHandler = @Sendable (CGImage?, LandmarkFrame, [MetricKind: Double], MultiPersonOutput, Int) -> Void
     /// 1 フレームの処理結果：(描画済み画像, フレーム, 指標（中央の人物）, 複数人モードの表示用データ, 録画済みフレーム数)
-    var onFrame: (@Sendable (CGImage?, LandmarkFrame, [MetricKind: Double], MultiPersonOutput, Int) -> Void)?
-
-    /// 1 フレームの処理が終わるたびに呼ばれる（onFrame の後）。ファイル処理の同期用
-    var onProcessed: (@Sendable () -> Void)?
+    var onFrame: FrameHandler? {
+        get { callbacks.withLock { $0.frame } } set { callbacks.withLock { $0.frame = newValue } }
+    }
+    /// 動画ファイルのフレーム（handleFileFrame で送ったもの）の処理が終わるたびに呼ばれる（onFrame の後）。ファイル処理の同期用。
+    /// カメラのフレームでは呼ばない（処理を始める直前のカメラのフレームの結果で 1 フレームずれないように）
+    var onProcessed: (@Sendable () -> Void)? {
+        get { callbacks.withLock { $0.processed } } set { callbacks.withLock { $0.processed = newValue } }
+    }
     /// 深度推定の設定にサイドカーが応答したとき（状態の表示用）
-    var onDepthStatus: (@Sendable (DepthStatus) -> Void)?
+    var onDepthStatus: (@Sendable (DepthStatus) -> Void)? {
+        get { callbacks.withLock { $0.depthStatus } } set { callbacks.withLock { $0.depthStatus = newValue } }
+    }
+    /// モードの切り替えにサイドカーが応答したとき：(要求の通し番号（setPersonMode の seq）, サイドカーのモード, 切り替えられなかった理由)
+    var onModeReply: (@Sendable (Int?, Int, String?) -> Void)? {
+        get { callbacks.withLock { $0.modeReply } } set { callbacks.withLock { $0.modeReply = newValue } }
+    }
+
+    private struct Callbacks {
+        var frame: FrameHandler?
+        var processed: (@Sendable () -> Void)?
+        var depthStatus: (@Sendable (DepthStatus) -> Void)?
+        var modeReply: (@Sendable (Int?, Int, String?) -> Void)?
+    }
+    /// コールバックは画面側（メインスレッド）・処理スレッドから設定し，pipeline の queue やサイドカーの読み取りから呼ぶのでロックで守る
+    private let callbacks = OSAllocatedUnfairLock(initialState: Callbacks())
+    /// モードの切り替えの要求の通し番号（送った順）。サイドカーは送った順に応答する
+    private let modeReplies = OSAllocatedUnfairLock(initialState: ControlReplyOrder())
 
     private let queue = DispatchQueue(label: "landmark.pipeline")
     /// 制御メッセージ（モード・深度推定）を 1 つずつ順に送るためのキュー。前の応答を待ってから次を送る
@@ -49,8 +72,8 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private var depthConfig = DepthConfig()
     private let client: LandmarkerClient
     private var recorder: LandmarkRecorder?
-    /// サイドカーへ送った時刻（単調増加）→ (元画像, 元のタイムスタンプ)
-    private var pending: [Int: (image: CGImage, originalMs: Int)] = [:]
+    /// サイドカーへ送った時刻（単調増加）→ (元画像, 元のタイムスタンプ, 動画ファイルのフレームか)
+    private var pending: [Int: (image: CGImage, originalMs: Int, fromFile: Bool)] = [:]
     private var previousFrame: LandmarkFrame?
     private var frameSize = CGSize(width: 1280, height: 720)
     private var drawOptions = DrawOptions()
@@ -80,6 +103,7 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         self.client = client
         client.onResult = { [weak self] frame in self?.handleResult(frame) }
         client.onDepth = { [weak self] status in self?.handleDepthReply(status) }
+        client.onMode = { [weak self] mode, error in self?.handleModeReply(mode, error: error) }
     }
 
     func setDrawOptions(_ o: DrawOptions) { queue.async { self.drawOptions = o } }
@@ -111,16 +135,25 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// カメラのスレッドから呼ばれる。推論中なら何もしない（フレームを捨てる）。
     func handleCameraFrame(_ pb: CVPixelBuffer, _ ms: Int) {
         guard !queue.sync(execute: { cameraPaused }) else { return }
-        submit(pb, originalMs: ms)
+        submit(pb, originalMs: ms, fromFile: false)
     }
 
-    /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）
+    /// 動画ファイルの 1 フレームの結果を待つ期限（秒）。深度推定を毎フレーム同期で行うと CPU では数秒かかる
+    static let fileFrameDeadline: TimeInterval = 30
+
+    /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。送れなければ false
     func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int) -> Bool {
-        submit(pb, originalMs: ms)
+        submit(pb, originalMs: ms, fromFile: true)
     }
+
+    /// サイドカーが動いているか（終了していれば false）
+    var isSidecarRunning: Bool { client.isRunning }
+
+    /// それまでに受け取った結果の処理（queue に積んだもの）が終わるのを待つ
+    func drain() { queue.sync {} }
 
     @discardableResult
-    private func submit(_ pb: CVPixelBuffer, originalMs: Int) -> Bool {
+    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> Bool {
         guard client.isReady, !client.isBusy,
               let image = FrameEncoder.cgImage(from: pb),
               let jpeg = FrameEncoder.jpeg(image, width: Self.inferenceWidth) else { return false }
@@ -131,13 +164,14 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
                 w = originalMs + wireOffset
             }
             lastWire = w
-            pending[w] = (image, originalMs)
+            pending[w] = (image, originalMs, fromFile)
             if pending.count > 4 {
                 for k in pending.keys.sorted().dropLast(4) { pending[k] = nil }
             }
             return w
         }
-        return client.send(jpeg: jpeg, timestampMs: wire)
+        return client.send(jpeg: jpeg, timestampMs: wire,
+                           deadline: fromFile ? Self.fileFrameDeadline : LandmarkerClient.frameDeadline)
     }
 
     private func handleResult(_ result: LandmarkFrame) {
@@ -170,7 +204,7 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             }
             recorder?.append(frame, background: background, metrics: metrics)
             onFrame?(image, frame, metrics, people, recorder?.frameCount ?? 0)
-            onProcessed?()
+            if entry?.fromFile == true { onProcessed?() }
         }
     }
 
@@ -231,16 +265,30 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     }
 
     /// 人数モード（サイドカーのモード）を切り替える（1: 1 人，2: 複数人）。推論が空くのを待ってから送る。
-    /// 完了は client.onMode で通知される
-    func setPersonMode(_ mode: Int) {
+    /// 完了は onModeReply で seq（要求の通し番号）と一緒に通知される
+    func setPersonMode(_ mode: Int, seq: Int = 0) {
         controlQueue.async { [self] in
-            sendControlWhenIdle { client.sendControl(mode: mode) }
-            queue.async {
-                self.previousFrame = nil
-                self.personMode = mode
-                self.resetPeople()
+            sendControlWhenIdle {
+                modeReplies.withLock { $0.didSend(seq) }
+                if client.sendControl(mode: mode) { return true }
+                modeReplies.withLock { $0.cancel(seq) }
+                return false
             }
+            // パイプラインのモードは応答（handleModeReply）で合わせる（失敗なら元のモードのまま）
         }
+    }
+
+    private func handleModeReply(_ mode: Int, error: String?) {
+        let seq = modeReplies.withLock { $0.reply() }
+        // サイドカーの今のモードに合わせる（切り替えられなかったときは元のモードが返る）。応答までフレームは送らないので，
+        // ここで速度の基準と人物番号を捨てても取りこぼしは無い
+        queue.async { [self] in
+            guard mode == 1 || mode == 2 else { return }
+            previousFrame = nil
+            personMode = mode
+            resetPeople()
+        }
+        onModeReply?(seq, mode, error)
     }
 
     /// 深度推定の設定（画面のチェック）をサイドカーへ送る。応答は onDepthStatus で通知される
@@ -255,17 +303,40 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     var currentDepthConfig: DepthConfig { queue.sync { depthConfig } }
 
     /// 深度推定の設定を送り，応答を待って返す（動画の処理用．画面の設定は変えない）。
-    /// 同期の設定では重みの読み込み（初回はダウンロード）を待つので，timeout は長めにする。応答が無ければ nil
-    func setDepthAndWait(_ config: DepthConfig, timeout: TimeInterval) -> DepthStatus? {
+    /// 同期の設定では重みの読み込み（初回はダウンロード）を待つので，timeout は長めにする。
+    /// 短い刻みで待ち，中止（isCancelled）・サイドカーの終了・timeout で諦めて nil を返す。
+    /// 同期の設定（config.sync）を送ったのに同期でない状態が返ったら，使えなかったものとして扱う
+    func setDepthAndWait(_ config: DepthConfig, timeout: TimeInterval,
+                         isCancelled: @escaping @Sendable () -> Bool = { false }) -> DepthStatus? {
         let done = DispatchSemaphore(value: 0)
         let box = DepthStatusBox()
-        depthReplyLock.lock(); depthReplyWaiter = (done, box); depthReplyLock.unlock()
         controlQueue.async { [self] in
-            if !sendControlWhenIdle({ client.sendControl(depth: config) }) { done.signal() }
+            let sent = sendControlWhenIdle(giveUp: { box.isAbandoned }) {
+                // 待ち手は送る直前に登録する（前の制御メッセージの応答と取り違えないように．送れるのは推論が空いているときだけ）
+                depthReplyLock.lock(); depthReplyWaiter = (done, box); depthReplyLock.unlock()
+                if client.sendControl(depth: config) { return true }
+                depthReplyLock.lock()
+                if depthReplyWaiter?.1 === box { depthReplyWaiter = nil }
+                depthReplyLock.unlock()
+                return false
+            }
+            if !sent { done.signal() }
         }
-        let ok = done.wait(timeout: .now() + timeout) == .success
-        depthReplyLock.lock(); depthReplyWaiter = nil; depthReplyLock.unlock()
-        return ok ? box.get() : nil
+        let limit = Date().addingTimeInterval(timeout)
+        while done.wait(timeout: .now() + 0.2) == .timedOut {
+            if isCancelled() || !client.isRunning || Date() > limit {
+                box.abandon()
+                depthReplyLock.lock()
+                if depthReplyWaiter?.1 === box { depthReplyWaiter = nil }
+                depthReplyLock.unlock()
+                return nil
+            }
+        }
+        guard let status = box.get() else { return nil }
+        if config.sync, status.isOn, status.sync != true {
+            return DepthStatus(state: .off, error: "深度推定の設定の応答が同期の設定ではありません")
+        }
+        return status
     }
 
     private func handleDepthReply(_ status: DepthStatus) {
@@ -280,9 +351,10 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// 推論が空くのを待って制御メッセージを送る（controlQueue 上で呼ぶ）。送れたら true。
     /// 前の制御メッセージ（モデルの読み込みで数秒〜数十秒）の応答を待つので，サイドカーが動いている間は諦めない
     @discardableResult
-    private func sendControlWhenIdle(_ send: () -> Bool) -> Bool {
-        while client.isRunning {
+    private func sendControlWhenIdle(giveUp: () -> Bool = { false }, _ send: () -> Bool) -> Bool {
+        while client.isRunning && !giveUp() {
             waitUntilIdle()
+            if giveUp() { return false }
             if send() { return true }
             usleep(5000)
         }
@@ -298,8 +370,12 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 nonisolated private final class DepthStatusBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: DepthStatus?
+    private var abandoned = false
     func set(_ v: DepthStatus) { lock.lock(); value = v; lock.unlock() }
     func get() -> DepthStatus? { lock.lock(); defer { lock.unlock() }; return value }
+    /// 待つのをやめた（まだ送っていなければ送らない）
+    func abandon() { lock.lock(); abandoned = true; lock.unlock() }
+    var isAbandoned: Bool { lock.lock(); defer { lock.unlock() }; return abandoned }
 }
 
 nonisolated enum FrameEncoder {

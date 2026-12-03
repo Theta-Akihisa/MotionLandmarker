@@ -53,13 +53,24 @@ final class AppState {
             resetSlotHistories()
             liveDepthPreview = nil
             guard let pipeline else { return }
-            isSwitchingPersonMode = true
-            pipeline.setPersonMode(personMode.sidecarMode)
+            // サイドカーが切り替えに失敗して元のモードに戻すとき（applyingSidecarMode）は送り直さない
+            if !applyingSidecarMode { requestPersonMode(pipeline) }
             updateDepthPreviewRequest()     // 深度の画像は 1 人モードだけ（モードの切り替えの後に送られる）
         }
     }
     /// モード切り替え中（モデルの読み込み中）
     var isSwitchingPersonMode = false
+    /// モードの切り替えの要求の通し番号（最後の要求への応答だけを採用する）
+    @ObservationIgnored private var modeRequestSeq = 0
+    /// サイドカーが返したモードに personMode を合わせている最中（didSet で切り替えを送り直さない）
+    @ObservationIgnored private var applyingSidecarMode = false
+
+    /// 今の人数モードをサイドカーへ送る（通し番号を付ける．応答は launch の onModeReply）
+    private func requestPersonMode(_ pipeline: LandmarkPipeline) {
+        modeRequestSeq += 1
+        isSwitchingPersonMode = true
+        pipeline.setPersonMode(personMode.sidecarMode, seq: modeRequestSeq)
+    }
 
     // MARK: 深度推定（任意・研究用．DepthAssist.swift）
 
@@ -571,8 +582,13 @@ final class AppState {
 
     var isReady: Bool { sidecarState == .ready && camera.isCameraAvailable && !isSwitchingPersonMode }
 
+    /// サイドカーの準備（uv sync など）から起動までの間か。この間に start がもう一度呼ばれても（⌘N で開いた
+    /// 2 つ目のウインドウの onAppear など）サイドカーを 2 つ起動しないように
+    @ObservationIgnored private var isStarting = false
+
     func start() {
-        guard client == nil else { return }
+        guard client == nil, !isStarting else { return }
+        isStarting = true
         refreshLastRecording()
         camera.start()
         sidecarState = .preparing("サイドカーを準備中…")
@@ -607,7 +623,10 @@ final class AppState {
                     if let failure { self.depthFailure = failure }
                 }
             } catch {
-                await MainActor.run { self.sidecarState = .failed(error.localizedDescription) }
+                await MainActor.run {
+                    self.isStarting = false
+                    self.sidecarState = .failed(error.localizedDescription)
+                }
             }
         }
     }
@@ -635,7 +654,8 @@ final class AppState {
         }
     }
 
-    private func launch(uv: URL, project: URL) {
+    private func launch(uv: URL, project: URL, noSync: Bool = false) {
+        isStarting = false
         sidecarUV = uv
         sidecarProject = project
         liveDepthPreview = nil
@@ -646,14 +666,15 @@ final class AppState {
         pipeline.setTileAspects(tileAspects)
         pipeline.setOverlayView(personMode == .overlay)
         pipeline.setReferenceSlot(selectedPerson)
+        isSwitchingPersonMode = false
+        let clientID = ObjectIdentifier(client)
         client.onReady = {
             Task { @MainActor in
+                guard self.pipeline === pipeline else { return }
                 self.sidecarState = .ready
-                // 前回のモードが複数人なら起動後に切り替える（サイドカーは 1 人モードで起動する）
-                if self.personMode.isMulti {
-                    self.isSwitchingPersonMode = true
-                    pipeline.setPersonMode(self.personMode.sidecarMode)
-                }
+                // 今のモードを人数によらず送る（サイドカーは 1 人モードで起動する）。複数人モードに切り替えられなければ
+                // サイドカーは 1 人モードのまま失敗を返し，onModeReply で画面のモードを戻す（再起動のたびに落ちないように）
+                self.requestPersonMode(pipeline)
                 // 深度推定はモードの切り替えの後に送る（制御メッセージは順に 1 つずつ送られる）。
                 // 再起動したサイドカーは深度推定オフで起動するので，毎回送り直す
                 if self.depthEnabled, self.depthFailure == nil { self.applyDepth() }
@@ -662,15 +683,28 @@ final class AppState {
         pipeline.onDepthStatus = { status in
             Task { @MainActor in self.depthStatus = status.isOn || status.error != nil ? status : nil }
         }
-        client.onMode = { m in
+        pipeline.onModeReply = { seq, m, error in
             Task { @MainActor in
+                // 最後に要求した切り替えへの応答だけを採用する（それより前の要求への応答では状態を変えない）
+                guard self.pipeline === pipeline,
+                      ControlReplyOrder.isCurrent(reply: seq, latest: self.modeRequestSeq) else { return }
                 self.isSwitchingPersonMode = false
+                guard let error else { return }
+                // 切り替えられなかった：サイドカーのモード（元のモード）に画面を戻し，理由を出す。
                 // サイドカーは 1 / 2 しか返さない。複数人（分割 / 重複）のどちらでも 2 なので，検出の種類だけを比べる
-                if let mode = PersonMode(rawValue: m), mode.isMulti != self.personMode.isMulti { self.personMode = mode }
+                if let mode = PersonMode(rawValue: m), mode.isMulti != self.personMode.isMulti {
+                    self.applyingSidecarMode = true
+                    self.personMode = mode
+                    self.applyingSidecarMode = false
+                }
+                self.statusMessage = "人数モードを切り替えられません: \(error)"
             }
         }
         client.onExit = { code, log in
             Task { @MainActor in
+                // 再起動した後に前のサイドカーの終了が届いても，今のサイドカーの状態は変えない
+                guard self.client.map(ObjectIdentifier.init) == clientID else { return }
+                self.isSwitchingPersonMode = false
                 self.sidecarExitLog = log
                 self.sidecarState = .failed("推論プロセスが終了しました (code \(code))．「ログ」で詳細を表示")
             }
@@ -689,7 +723,7 @@ final class AppState {
         }
         camera.onFrame = { pb, ms in pipeline.handleCameraFrame(pb, ms) }
         do {
-            try client.start(uv: uv, project: project)
+            try client.start(uv: uv, project: project, noSync: noSync)
             sidecarState = .preparing("MediaPipe モデルを読み込み中…")
             self.client = client
             self.pipeline = pipeline
@@ -800,7 +834,8 @@ final class AppState {
 
     /// 動画を選んで処理し，完了したら overlay 動画と波形を再生する
     func importVideo() {
-        guard let pipeline, isReady, !isRecording, !isImporting else { return }
+        // 深度推定の依存関係を入れている最中は始めない（入れ終わったときに送るカメラ映像用の設定が，処理の同期の設定に割り込むため）
+        guard let pipeline, isReady, !isRecording, !isImporting, !isInstallingDepth else { return }
         let panel = NSOpenPanel()
         panel.title = "処理する動画を選ぶ"
         panel.message = "動画のランドマークを抽出し，保存先に CSV / JSON / 動画3種を生成します"
@@ -866,6 +901,13 @@ final class AppState {
     }
 
     private func finishImport(_ result: Result<VideoImporter.Result, Error>) {
+        if let afterImport {
+            // アプリの終了のために中止した：書き出しは終わっているので，再生などはせずに終了を続ける
+            self.afterImport = nil
+            isImporting = false
+            afterImport()
+            return
+        }
         pipeline?.setCameraPaused(false)
         isImporting = false
         if playbackURL == nil { camera.resume() }
@@ -935,15 +977,24 @@ final class AppState {
         statusMessage = nil
     }
 
-    /// 終了処理。録画中なら書き出し完了後に completion を呼ぶ。
+    /// 終了処理。録画中なら書き出し完了後に，動画の処理中なら中止して書き出しが終わってから（finishImport）completion を呼ぶ。
     func shutdown(completion: @escaping @MainActor () -> Void) {
         camera.stop()
         let finish: @MainActor () -> Void = { [self] in
             client?.stop()
             completion()
         }
-        if isRecording { stopRecording(completion: finish) } else { finish() }
+        if isImporting {
+            afterImport = finish
+            importCancel.cancel()
+        } else if isRecording {
+            stopRecording(completion: finish)
+        } else {
+            finish()
+        }
     }
+    /// 動画の処理が終わったら呼ぶ（アプリの終了を待たせているとき）
+    @ObservationIgnored private var afterImport: (@MainActor () -> Void)?
 }
 
 /// スレッド間で共有する中止フラグ

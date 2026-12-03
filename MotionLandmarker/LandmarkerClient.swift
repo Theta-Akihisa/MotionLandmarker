@@ -164,61 +164,165 @@ nonisolated enum SidecarBootstrap {
     }
 }
 
+/// 制御メッセージの応答と要求の対応付け（通し番号）。
+/// サイドカーは制御メッセージに送った順で 1 行ずつ応答するので，送った通し番号を順に積み，応答のたびに先頭を取り出す。
+/// 画面側は最後に要求した番号の応答だけを採用する（古い要求への応答で状態を書き戻さない）
+nonisolated struct ControlReplyOrder: Sendable {
+    private var sent: [Int] = []
+
+    /// 送る要求の番号を積む
+    mutating func didSend(_ seq: Int) { sent.append(seq) }
+    /// 送れなかった要求を取り消す
+    mutating func cancel(_ seq: Int) {
+        if let i = sent.lastIndex(of: seq) { sent.remove(at: i) }
+    }
+    /// 応答が来た：対応する要求の番号（積んでいなければ nil）
+    mutating func reply() -> Int? { sent.isEmpty ? nil : sent.removeFirst() }
+
+    /// 応答 replySeq を，最後に要求した番号 latest に対する応答として採用するか
+    static func isCurrent(reply replySeq: Int?, latest: Int) -> Bool { replySeq == latest }
+}
+
 /// サイドカープロセスとの通信。スレッドセーフ。
+/// 送った要求（フレーム・制御メッセージ）には期限を持たせ，期限までに応答が無ければサイドカーが止まったとみなして終了させる
+/// （onExit で失敗として通知され，画面の「再起動」で起動し直せる）。応答を待ったまま推論が永久に止まらないように
 nonisolated final class LandmarkerClient: @unchecked Sendable {
-    var onResult: (@Sendable (LandmarkFrame) -> Void)?
-    var onReady: (@Sendable () -> Void)?
-    /// モード切り替えの完了（サイドカーが返したモード番号）
-    var onMode: (@Sendable (Int) -> Void)?
+    /// フレームの応答の既定の期限（秒）
+    static let frameDeadline: TimeInterval = 10
+    /// モードの切り替え（モデルの読み込み．初回は YOLO の重みのダウンロード）の期限（秒）
+    static let modeDeadline: TimeInterval = 600
+    /// 深度推定の設定の期限（秒）。同期の設定は重みの読み込み（初回はダウンロード）を待つので長い
+    static let depthDeadline: TimeInterval = 120
+    static let depthSyncDeadline: TimeInterval = 900
+
+    private enum RequestKind { case frame, mode, depth }
+    private struct InFlight {
+        let kind: RequestKind
+        let timestampMs: Int
+        let deadline: Date
+    }
+
+    var onResult: (@Sendable (LandmarkFrame) -> Void)? {
+        get { locked { _onResult } } set { locked { _onResult = newValue } }
+    }
+    var onReady: (@Sendable () -> Void)? {
+        get { locked { _onReady } } set { locked { _onReady = newValue } }
+    }
+    /// モード切り替えの応答（サイドカーが返したモード番号，切り替えられなかったときの理由）
+    var onMode: (@Sendable (Int, String?) -> Void)? {
+        get { locked { _onMode } } set { locked { _onMode = newValue } }
+    }
     /// 深度推定の設定の応答（サイドカーが返した状態）
-    var onDepth: (@Sendable (DepthStatus) -> Void)?
-    var onExit: (@Sendable (Int32, String) -> Void)?
+    var onDepth: (@Sendable (DepthStatus) -> Void)? {
+        get { locked { _onDepth } } set { locked { _onDepth = newValue } }
+    }
+    /// プロセスの終了（終了コード，標準エラー出力の末尾）。標準出力・標準エラーを読み切ってから呼ぶ
+    var onExit: (@Sendable (Int32, String) -> Void)? {
+        get { locked { _onExit } } set { locked { _onExit = newValue } }
+    }
+
+    private var _onResult: (@Sendable (LandmarkFrame) -> Void)?
+    private var _onReady: (@Sendable () -> Void)?
+    private var _onMode: (@Sendable (Int, String?) -> Void)?
+    private var _onDepth: (@Sendable (DepthStatus) -> Void)?
+    private var _onExit: (@Sendable (Int32, String) -> Void)?
 
     private let process = Process()
     private let stdinPipe = Pipe()
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
     private let lock = NSLock()
-    private var busy = false
+    private var inFlight: InFlight?
+    private var started = false
     private var running = false
+    private var ready = false
+    private var timedOut = false
+    /// 標準出力の読みかけの行（stdout の readabilityHandler の中だけで触る）
     private var lineBuffer = Data()
-    private var stderrLog = ""
+    /// 標準エラー出力の末尾（バイト列で溜め，終了時に復号する．UTF-8 の文字の途中で切れても読めるように）
+    private var stderrData = Data()
+    private static let stderrKeepBytes = 16_000
+    /// 標準出力・標準エラーをそれぞれ読み切ったら signal する（終了の通知はその後）。DispatchGroup は enter したまま解放すると
+    /// 落ちるので（stop でハンドラを外したとき），初期値 0 のセマフォを使う
+    private let drained = DispatchSemaphore(value: 0)
 
-    private(set) var isReady = false
-
-    /// 推論中（送ったフレームの結果待ち）かどうか
-    var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return busy }
+    /// 推論の準備ができているか（{"ready": true} を受け取ってから終了まで）
+    var isReady: Bool { locked { ready } }
+    /// 推論中（送ったフレームの結果・制御メッセージの応答待ち）かどうか。期限を過ぎていればここでサイドカーを終了させる
+    var isBusy: Bool {
+        expireIfNeeded()
+        return locked { inFlight != nil }
+    }
     /// プロセスが動いているか（終了したら false）
-    var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
+    var isRunning: Bool { locked { running } }
 
-    func start(uv: URL, project: URL) throws {
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        return body()
+    }
+
+    /// noSync：uv run に環境の同期をさせない（同期に失敗したとき，既にある .venv で起動する）。
+    /// 2 回目以降の呼び出しは何もしない（1 つのクライアントで起動するサイドカーは 1 つ）
+    func start(uv: URL, project: URL, noSync: Bool = false) throws {
+        let first: Bool = locked {
+            defer { started = true }
+            return !started
+        }
+        guard first else { return }
         process.executableURL = uv
-        process.arguments = ["run", "--project", project.path, "--python", "3.12", "landmarker.py"]
+        process.arguments = ["run", "--project", project.path, "--python", "3.12"]
+            + (noSync ? ["--no-sync"] : []) + ["landmarker.py"]
         process.currentDirectoryURL = project
         process.environment = SidecarBootstrap.environment(uv: uv)
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        // 終了後は空のデータ（EOF）で呼ばれ続けるので，空を受け取ったらハンドラを外す
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            self?.consume(handle.availableData)
+            let data = handle.availableData
+            guard let self else { handle.readabilityHandler = nil; return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                self.drained.signal()
+                return
+            }
+            self.consume(data)
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self, let s = String(data: handle.availableData, encoding: .utf8) else { return }
-            self.lock.lock()
-            self.stderrLog = String((self.stderrLog + s).suffix(4000))
-            self.lock.unlock()
+            let data = handle.availableData
+            guard let self else { handle.readabilityHandler = nil; return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                self.drained.signal()
+                return
+            }
+            self.appendStderr(data)
         }
         process.terminationHandler = { [weak self] p in
             guard let self else { return }
             self.lock.lock()
             self.running = false
-            self.isReady = false
-            let log = self.stderrLog
+            self.ready = false
+            self.inFlight = nil
             self.lock.unlock()
-            self.onExit?(p.terminationStatus, log)
+            let status = p.terminationStatus
+            // 残りの出力（最後の行・エラーの末尾）を読み切ってから通知する。孫プロセスがパイプを持ったまま残っても
+            // 止まらないよう，待つのは少しだけ
+            DispatchQueue.global().async {
+                let limit = DispatchTime.now() + 3
+                for _ in 0..<2 { _ = self.drained.wait(timeout: limit) }
+                let log = self.locked { String(decoding: self.stderrData, as: UTF8.self) }
+                self.onExit?(status, String(log.suffix(4000)))
+            }
         }
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            throw error
+        }
         lock.lock(); running = true; lock.unlock()
     }
 
@@ -229,58 +333,91 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
-    /// 推論中でなければフレームを送る。送れなかった場合は false（フレームは捨てる）。
-    @discardableResult
-    func send(jpeg: Data, timestampMs: Int) -> Bool {
+    private func appendStderr(_ data: Data) {
         lock.lock()
-        guard running, isReady, !busy else { lock.unlock(); return false }
-        busy = true
+        stderrData.append(data)
+        if stderrData.count > Self.stderrKeepBytes {
+            stderrData = Data(stderrData.suffix(Self.stderrKeepBytes))
+        }
         lock.unlock()
+    }
 
-        var header = Data(capacity: 12)
-        var len = UInt32(jpeg.count).bigEndian
-        var ts = UInt64(max(0, timestampMs)).bigEndian
-        header.append(Data(bytes: &len, count: 4))
-        header.append(Data(bytes: &ts, count: 8))
+    /// 送った要求が期限を過ぎていたら，サイドカーが止まったとみなして終了させる（1 回だけ）
+    private func expireIfNeeded() {
+        lock.lock()
+        guard let f = inFlight, running, !timedOut, Date() > f.deadline else { lock.unlock(); return }
+        timedOut = true
+        let what: String
+        switch f.kind {
+        case .frame: what = "フレーム（\(f.timestampMs) ms）の推論"
+        case .mode: what = "モードの切り替え"
+        case .depth: what = "深度推定の設定"
+        }
+        stderrData.append(Data("\n[MotionLandmarker] \(what)が期限までに応答しないので，推論プロセスを終了します\n".utf8))
+        lock.unlock()
+        process.terminate()
+        let process = self.process
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+    }
+
+    /// 送れる状態なら要求を登録する（推論中・未準備なら false）
+    private func begin(_ kind: RequestKind, timestampMs: Int, deadline: TimeInterval) -> Bool {
+        expireIfNeeded()
+        lock.lock(); defer { lock.unlock() }
+        guard running, ready, inFlight == nil else { return false }
+        inFlight = InFlight(kind: kind, timestampMs: timestampMs, deadline: Date().addingTimeInterval(deadline))
+        // 誰も isBusy を見ていなくても（動画の処理で結果を待っている間など）期限で確かめる
+        DispatchQueue.global().asyncAfter(deadline: .now() + deadline + 0.05) { [weak self] in self?.expireIfNeeded() }
+        return true
+    }
+
+    private func write(_ data: Data) -> Bool {
         do {
-            try stdinPipe.fileHandleForWriting.write(contentsOf: header + jpeg)
+            try stdinPipe.fileHandleForWriting.write(contentsOf: data)
+            return true
         } catch {
-            lock.lock(); busy = false; lock.unlock()
+            lock.lock(); inFlight = nil; lock.unlock()
             return false
         }
-        return true
+    }
+
+    private static func header(length: UInt32, value: UInt64) -> Data {
+        var header = Data(capacity: 12)
+        var len = length.bigEndian
+        var v = value.bigEndian
+        header.append(Data(bytes: &len, count: 4))
+        header.append(Data(bytes: &v, count: 8))
+        return header
+    }
+
+    /// 推論中でなければフレームを送る。送れなかった場合は false（フレームは捨てる）。
+    /// deadline 秒までに結果が無ければサイドカーを終了させる
+    @discardableResult
+    func send(jpeg: Data, timestampMs: Int, deadline: TimeInterval = LandmarkerClient.frameDeadline) -> Bool {
+        let ts = max(0, timestampMs)
+        guard begin(.frame, timestampMs: ts, deadline: deadline) else { return false }
+        return write(Self.header(length: UInt32(jpeg.count), value: UInt64(ts)) + jpeg)
     }
 
     /// 制御メッセージ（payload_len = 0，timestamp = モード番号）を送る。推論中は送れない（false）。
     /// 応答（{"mode": n}）が来るまで busy にして，フレームの送信を止める。
     @discardableResult
-    func sendControl(mode: Int) -> Bool { sendControl(value: mode) }
+    func sendControl(mode: Int) -> Bool { sendControl(.mode, value: mode, deadline: Self.modeDeadline) }
 
     /// 深度推定の設定を送る。応答（{"depth": {...}}）が来るまで busy（同期の設定では重みの読み込みを待つ）
     @discardableResult
-    func sendControl(depth: DepthConfig) -> Bool { sendControl(value: depth.controlValue) }
+    func sendControl(depth: DepthConfig) -> Bool {
+        sendControl(.depth, value: depth.controlValue, deadline: depth.sync ? Self.depthSyncDeadline : Self.depthDeadline)
+    }
 
-    private func sendControl(value: Int) -> Bool {
-        lock.lock()
-        guard running, isReady, !busy else { lock.unlock(); return false }
-        busy = true
-        lock.unlock()
-        var header = Data(capacity: 12)
-        var len = UInt32(0).bigEndian
-        var m = UInt64(value).bigEndian
-        header.append(Data(bytes: &len, count: 4))
-        header.append(Data(bytes: &m, count: 8))
-        do {
-            try stdinPipe.fileHandleForWriting.write(contentsOf: header)
-        } catch {
-            lock.lock(); busy = false; lock.unlock()
-            return false
-        }
-        return true
+    private func sendControl(_ kind: RequestKind, value: Int, deadline: TimeInterval) -> Bool {
+        guard begin(kind, timestampMs: value, deadline: deadline) else { return false }
+        return write(Self.header(length: 0, value: UInt64(value)))
     }
 
     private func consume(_ data: Data) {
-        guard !data.isEmpty else { return }
         lineBuffer.append(data)
         while let nl = lineBuffer.firstIndex(of: UInt8(ascii: "\n")) {
             let line = lineBuffer.subdata(in: lineBuffer.startIndex..<nl)
@@ -289,21 +426,34 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         }
     }
 
+    /// フレームの結果の行（{"t": ... で始まる．サイドカーは "t" を先頭に書く）か
+    static func looksLikeFrameResult(_ line: Data) -> Bool {
+        line.starts(with: Data(#"{"t":"#.utf8))
+    }
+
     private func handle(line: Data) {
         if let frame = LandmarkFrame(jsonLine: line) {
-            lock.lock(); busy = false; lock.unlock()
+            lock.lock(); inFlight = nil; lock.unlock()
             onResult?(frame)
         } else if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
             if obj["ready"] as? Bool == true {
-                lock.lock(); isReady = true; busy = false; lock.unlock()
+                lock.lock(); ready = true; inFlight = nil; lock.unlock()
                 onReady?()
             } else if let m = obj["mode"] as? Int {
-                lock.lock(); busy = false; lock.unlock()
-                onMode?(m)
+                lock.lock(); inFlight = nil; lock.unlock()
+                onMode?(m, obj["error"] as? String)
             } else if obj["depth"] != nil {
-                lock.lock(); busy = false; lock.unlock()
+                lock.lock(); inFlight = nil; lock.unlock()
                 onDepth?(DepthStatus(json: obj["depth"]) ?? DepthStatus(state: .off, error: "応答を読めません"))
             }
+        } else if Self.looksLikeFrameResult(line) {
+            // フレームの結果なのに読めない行（以前の版のサイドカーの NaN など）。結果を待っている側が止まらないよう，
+            // 送ったフレームを未検出として渡す
+            lock.lock()
+            let f = inFlight
+            if f?.kind == .frame { inFlight = nil }
+            lock.unlock()
+            if let f, f.kind == .frame { onResult?(LandmarkFrame.empty(timestampMs: f.timestampMs)) }
         }
     }
 }

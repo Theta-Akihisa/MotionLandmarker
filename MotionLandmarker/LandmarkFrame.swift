@@ -110,12 +110,19 @@ nonisolated struct LandmarkFrame: Sendable {
         return r.width > 0 && r.height > 0 ? r : nil
     }
 
+    /// [[x, y, z(, vis)]...] → ランドマーク。形が違う・有限でない値がある部位は未検出（空）にする
     private static func parse(_ value: Any?) -> [Landmark] {
         guard let rows = value as? [[NSNumber]] else { return [] }
-        return rows.map { r in
-            Landmark(x: r[0].doubleValue, y: r[1].doubleValue, z: r[2].doubleValue,
-                     visibility: r.count > 3 ? r[3].doubleValue : 1)
+        var out: [Landmark] = []
+        out.reserveCapacity(rows.count)
+        for r in rows {
+            guard r.count >= 3 else { return [] }
+            let l = Landmark(x: r[0].doubleValue, y: r[1].doubleValue, z: r[2].doubleValue,
+                             visibility: r.count > 3 ? r[3].doubleValue : 1)
+            guard l.x.isFinite, l.y.isFinite, l.z.isFinite, l.visibility.isFinite else { return [] }
+            out.append(l)
         }
+        return out
     }
 }
 

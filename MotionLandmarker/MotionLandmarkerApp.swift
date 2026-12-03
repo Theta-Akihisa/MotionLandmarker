@@ -14,6 +14,9 @@ struct MotionLandmarkerApp: App {
     @AppStorage(UIScale.key) private var uiScaleStep: Int = 0
 
     init() {
+        // 終了したサイドカーの標準入力（パイプ）に書いたとき，SIGPIPE でアプリごと落ちないようにする
+        // （書き込みはエラーとして返り，LandmarkerClient が送信の失敗として扱う）
+        signal(SIGPIPE, SIG_IGN)
         // `--check <動画>` は GUI を起動せずにパイプラインを検証して終了する
         if CommandLine.arguments.contains("--check") {
             exit(SelfCheck.run(arguments: CommandLine.arguments))
@@ -76,10 +79,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    /// 録画中に終了した場合，mp4 の末尾が書かれる前にプロセスが落ちないよう書き出し完了を待つ。
+    /// 録画中・動画の処理中に終了した場合，mp4 の末尾が書かれる前にプロセスが落ちないよう書き出し完了を待つ
+    /// （動画の処理は中止して，そこまでの出力を閉じる）。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let state else { return .terminateNow }
-        if state.isRecording {
+        if state.isRecording || state.isImporting {
             state.shutdown { NSApp.reply(toApplicationShouldTerminate: true) }
             return .terminateLater
         }

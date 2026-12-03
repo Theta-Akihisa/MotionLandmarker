@@ -87,6 +87,8 @@ nonisolated struct DepthStatus: Sendable, Equatable {
     var device: String = ""
     /// 使えない理由・失敗の内容
     var error: String?
+    /// 毎フレーム同期して推定する設定か（サイドカーの応答の "sync"．無ければ nil）
+    var sync: Bool?
 
     var isOn: Bool { state != .off }
 
@@ -99,6 +101,7 @@ nonisolated struct DepthStatus: Sendable, Equatable {
         error = d["error"] as? String
         ms = (d["ms"] as? NSNumber)?.doubleValue
         device = d["device"] as? String ?? ""
+        sync = d["sync"] as? Bool
         if (d["on"] as? Bool) != true {
             state = .off
         } else {
