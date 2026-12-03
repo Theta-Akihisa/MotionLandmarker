@@ -57,8 +57,14 @@ def test_person_combo_disabled_while_switching(window, qapp):
     assert w.person_mode == MODE_MULTI and not w.switching_mode and w.person_combo.isEnabled()
     w.person_combo.setCurrentIndex(2)
     assert not w.person_combo.isEnabled()
-    w._on_worker_failed("テストの失敗")                # 失敗しても押せなくならない
-    assert w.person_combo.isEnabled() and "テストの失敗" in w.status_label.text()
+    # ふつうのフレームの失敗では切り替え中のまま（切り替えの完了・失敗は別の通知で来る）
+    w._on_worker_failed("フレームの失敗")
+    assert w.switching_mode and not w.person_combo.isEnabled()
+    # 切り替えの失敗：ワーカーは元のモード（分割）に戻っているので，人数の選択も戻って押せる
+    w._on_mode_failed(MODE_MULTI, "テストの失敗")
+    assert not w.switching_mode and w.person_combo.isEnabled()
+    assert w.person_mode == MODE_MULTI and w.person_combo.currentData() == MODE_MULTI
+    assert "テストの失敗" in w.status_label.text()
     w.recording = True
     w._refresh_buttons()
     assert not w.person_combo.isEnabled()
