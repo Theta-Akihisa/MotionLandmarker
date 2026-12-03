@@ -640,6 +640,13 @@ class MainWindow(QMainWindow):
         now = time.monotonic()
         self.inference_times.append(now)
         self.inference_times = [t for t in self.inference_times if t > now - 2]
+        if self.recording and res.recording_error and not self.importing:
+            # 録画は最初のフレームで書き出しを開く（Pipeline.start_recording）．開けなかったら録画をやめる
+            self.recording = False
+            self.btn_record.setText("⏺\nRecord")
+            self.video.badge_tr = None
+            self.msg_label.setText(f"録画を開始できません: {res.recording_error}")
+            self._refresh_buttons()
         if self.recording:
             self.video.badge_tr = f"REC {res.recorded}"
         self._update_status()

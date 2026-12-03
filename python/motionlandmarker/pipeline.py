@@ -30,6 +30,7 @@ class Processed:
     overlay: renderer.Overlay | None = None                              # 複数人（重複）の重ね合わせ
     depth_view: "D.DepthView | None" = None                             # 1人モードで深度推定を使うときの深度の画像
     slot_metrics: dict[int, dict[str, float]] = field(default_factory=dict)   # 人物番号 -> 指標（複数人モード）
+    recording_error: str | None = None           # このフレームで録画を始められなかったとき，その理由
 
 
 class Pipeline:
@@ -53,6 +54,8 @@ class Pipeline:
         self._depth_last_submit = -10**9
         self.lock = threading.Lock()
         self.recorder: Recorder | None = None
+        # 録画の開始の予約（出力先，名前，複数人か）．録画のサイズを決めるため，次に処理するフレームで Recorder を作る
+        self._pending_recording: tuple[Path, str, bool] | None = None
         self.previous: Frame | None = None
         self.previous_by_slot: dict[int, Frame] = {}
         self.tile_aspects: dict[int, float] = {}     # タイル数 -> 表示のマスの縦横比（GUI が設定する．無ければ既定値）
@@ -180,20 +183,33 @@ class Pipeline:
                     count = 1 + max((q.slot for q in people), default=0)
                     aspect = self.tile_aspects.get(count, renderer.TILE_ASPECT)
                     tiles = renderer.person_tiles(people, bgr, (w, h), style, self.draw_options, aspect)
+            recording_error = None
+            if self._pending_recording is not None:
+                # 録画のサイズはこのフレームのサイズ（前の入力のサイズを使わないように）
+                root, stem, multi = self._pending_recording
+                self._pending_recording = None
+                try:
+                    self.recorder = Recorder(root, stem, (w, h), self.fps_hint, multi)
+                except Exception as e:
+                    recording_error = f"{type(e).__name__}: {e}"
             if self.recorder is not None:
                 self.recorder.depth_on |= self.depth_enabled    # 1 人モードの距離と肩幅（{stem}_depth.json）を書くか
                 self.recorder.append(frame, bgr, metrics)
             recorded = self.recorder.frame_count if self.recorder else 0
         return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay,
-                         depth_view=depth_view)
+                         depth_view=depth_view, recording_error=recording_error)
 
     def start_recording(self, output_root: Path, stem: str, multi_person: bool = False):
+        """録画を予約する．Recorder は次に処理するフレームで，そのフレームのサイズで作る
+        （作れなかったら，そのフレームの Processed.recording_error に理由が入る）."""
         with self.lock:
-            self.recorder = Recorder(output_root, stem, self.frame_size, self.fps_hint, multi_person)
+            self._pending_recording = (Path(output_root), stem, multi_person)
 
     def stop_recording(self) -> Recorder | None:
+        """録画を止めて書き出しを閉じる．まだ 1 フレームも記録していなければ（予約だけなら）None."""
         with self.lock:
             r, self.recorder = self.recorder, None
+            self._pending_recording = None
         if r is not None:
             r.finish()
         return r

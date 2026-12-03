@@ -14,6 +14,9 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
                  progress: Callable[[int, int], None] | None = None,
                  is_cancelled: Callable[[], bool] | None = None,
                  on_frame: Callable | None = None) -> Recorder:
+    """中止（is_cancelled）したときは，それまでに記録したフレームを書き出して返す．
+    1 フレームも記録できなかったとき（読み出せない動画，記録が始まる前の中止）と途中で失敗したときは RuntimeError 等を送出する．
+    途中で失敗したときも録画は止める（後から処理するライブ映像が同じ録画に混ざらないように）."""
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
         raise RuntimeError(f"動画を開けません: {video}")
@@ -25,9 +28,11 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
     stem = Path(video).stem
     sent = 0
     recorder_started = False
+    cancelled = False
     try:
         while True:
             if is_cancelled is not None and is_cancelled():
+                cancelled = True
                 break
             ok, frame = cap.read()
             if not ok:
@@ -36,6 +41,8 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
             ts = int(round(pos)) if pos and pos > 0 else int(sent * 1000.0 / fps)
             result = pipeline.process(frame, ts)
             sent += 1
+            if result.recording_error:
+                raise RuntimeError(f"書き出しを始められません: {result.recording_error}")
             if on_frame is not None:
                 on_frame(result)
             if not recorder_started:
@@ -44,12 +51,20 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
                 recorder_started = True
             if progress is not None:
                 progress(sent, max(total, sent))
+    except BaseException:
+        pipeline.stop_recording()   # 途中までの書き出しを閉じる
+        raise
     finally:
         pipeline.depth_sync = False
         cap.release()
         pipeline.reset_tracking()
-    if sent == 0:
-        raise RuntimeError("動画からフレームを読み出せません")
     r = pipeline.stop_recording()
-    assert r is not None
+    if r is None or r.frame_count == 0:
+        if r is not None:
+            r.discard()
+        if cancelled:
+            raise RuntimeError("中止しました（記録したフレームはありません）")
+        if sent == 0:
+            raise RuntimeError("動画からフレームを読み出せません")
+        raise RuntimeError("記録できるフレームがありません（動画が短すぎます）")
     return r
