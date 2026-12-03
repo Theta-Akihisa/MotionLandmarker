@@ -125,8 +125,14 @@ nonisolated final class LandmarkRecorder {
         record { try jsonFace.close() }
         record { try jsonHand.close() }
         record { try jsonPose.close() }
-        if let jsonPeople { record { try jsonPeople.close() } }
         let fm = FileManager.default
+        if let jsonPeople {
+            record { try jsonPeople.close() }
+        } else {
+            // 同じ名前を 1 人モードで処理し直したとき，古い複数人の people.json が残ると，再生で新しい 1 人の録画に
+            // 古い人物の枠が出るので消す（depth.json と同じ）
+            try? fm.removeItem(at: jsonDirectory.appendingPathComponent("\(stem)_people.json"))
+        }
         let depthURL = jsonDirectory.appendingPathComponent(DepthJSON.fileName(stem: stem))
         if let jsonDepth, depthUsed {
             record {

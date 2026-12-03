@@ -341,6 +341,8 @@ nonisolated enum SelfCheck {
             // 深度なしで処理し直したときに消すべき古い depth.json
             try? fm.createDirectory(at: jsonDir, withIntermediateDirectories: true)
             try? Data("[]".utf8).write(to: depthURL)
+            // 複数人で処理した後に 1 人で処理し直したときに消すべき古い people.json
+            try? Data("[]".utf8).write(to: jsonDir.appendingPathComponent("\(stem)_people.json"))
             guard let r = try? LandmarkRecorder(outputRoot: root, stem: stem, size: CGSize(width: 64, height: 48),
                                                 multiPerson: multi) else {
                 check(false, "録画：レコーダーを作れない"); continue
