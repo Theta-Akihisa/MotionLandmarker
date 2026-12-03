@@ -684,6 +684,13 @@ class MainWindow(QMainWindow):
 
     def _on_result(self, res):
         """res は pipeline.Processed（ライブと動画の処理中）."""
+        try:
+            self._show_result(res)
+        finally:
+            # 動画の処理中は，これを下ろすまでワーカーは次の表示用の結果を送らない（Worker.display_pending）
+            self.wt.worker.display_pending.clear()
+
+    def _show_result(self, res):
         if self.closing:
             return
         self.frame_seen = True

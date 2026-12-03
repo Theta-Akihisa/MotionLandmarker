@@ -29,6 +29,14 @@ class Worker(QObject):
         self.pipeline = Pipeline(MODE_SINGLE)
         self.busy = threading.Event()
         self.cancel_import = threading.Event()
+        # 動画の処理中の表示用の結果を GUI がまだ受け取っていない（GUI が _on_result で下ろす）．
+        # 処理は GUI を待たずに進むので，受け取っていない間は次の結果を送らない（キューに溜めない）
+        self.display_pending = threading.Event()
+
+    def _show_import_frame(self, result):
+        if not self.display_pending.is_set():
+            self.display_pending.set()
+            self.result.emit(result)
 
     @Slot()
     def warm_up(self):
@@ -79,11 +87,12 @@ class Worker(QObject):
     def run_import(self, video: str, output_root: str, multi: bool):
         self.busy.set()
         self.cancel_import.clear()
+        self.display_pending.clear()
         try:
             r = import_video(Path(video), Path(output_root), self.pipeline, multi,
                              progress=lambda d, t: self.import_progress.emit(d, t),
                              is_cancelled=self.cancel_import.is_set,
-                             on_frame=self.result.emit)
+                             on_frame=self._show_import_frame)
             self.import_finished.emit(r, "")
         except Exception as e:
             self.import_finished.emit(None, str(e))
