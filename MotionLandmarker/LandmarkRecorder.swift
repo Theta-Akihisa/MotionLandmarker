@@ -19,6 +19,8 @@
 //    results_data/video_overlay/{stem}_overlay.mp4  （映像＋ランドマーク）
 //    results_data/video_skeleton/{stem}_skeleton.mp4（ランドマークのみ）
 //  推論を通ったフレームだけを記録するため，動画のフレーム数と CSV / JSON の行数は通常一致する。
+//  JSON は全フレームをメモリに溜めず，フレームごとに配列の要素をファイルへ書き足し，録画の終わりに配列を閉じる
+//  （JSONArrayFileWriter．内容・キー・配列の構造は以前のまとめ書きと同じで，インデントだけが違う）。
 //
 
 import AVFoundation
@@ -39,11 +41,14 @@ nonisolated final class LandmarkRecorder {
     private let skeleton: H264Writer
     private let csv: LandmarkCSVWriter
     private let metricsCSV: MetricsCSVWriter
-    private var jsonFace: [[String: Any]] = []
-    private var jsonHand: [[String: Any]] = []
-    private var jsonPose: [[String: Any]] = []
-    private var jsonPeople: [[String: Any]] = []
-    private var jsonDepth: [[String: Any]] = []
+    private let jsonFace: JSONArrayFileWriter
+    private let jsonHand: JSONArrayFileWriter
+    private let jsonPose: JSONArrayFileWriter
+    /// 複数人モードだけ
+    private let jsonPeople: JSONArrayFileWriter?
+    /// 1 人モードだけ。深度推定を使ったかは録画の終わりまで分からないので一時ファイルに書き，使っていれば
+    /// {stem}_depth.json に置き換える（使っていなければ消す）
+    private let jsonDepth: JSONArrayFileWriter?
     /// 録画中に一度でも深度推定を使ったか（1 人モードの depth.json を書くか）
     private(set) var depthUsed = false
     /// 複数人モードで録画しているか（people.json を書く）
@@ -74,6 +79,13 @@ nonisolated final class LandmarkRecorder {
         skeleton = try H264Writer(url: skeletonURL, size: size)
         csv = try LandmarkCSVWriter(directory: csvDirectory, stem: stem)
         metricsCSV = try MetricsCSVWriter(url: csvDirectory.appendingPathComponent("\(stem)_metrics.csv"))
+        jsonFace = try JSONArrayFileWriter(url: jsonDirectory.appendingPathComponent("\(stem)_face.json"))
+        jsonHand = try JSONArrayFileWriter(url: jsonDirectory.appendingPathComponent("\(stem)_hand.json"))
+        jsonPose = try JSONArrayFileWriter(url: jsonDirectory.appendingPathComponent("\(stem)_pose.json"))
+        jsonPeople = multiPerson
+            ? try JSONArrayFileWriter(url: jsonDirectory.appendingPathComponent("\(stem)_people.json")) : nil
+        jsonDepth = multiPerson ? nil
+            : try JSONArrayFileWriter(url: jsonDirectory.appendingPathComponent(".\(DepthJSON.fileName(stem: stem)).partial"))
     }
 
     func append(_ frame: LandmarkFrame, background: CGImage?, metrics: [MetricKind: Double]) {
@@ -88,11 +100,13 @@ nonisolated final class LandmarkRecorder {
         }
         csv.append(frameIndex: frameCount, frame: frame)
         metricsCSV.append(frameIndex: frameCount, timestampMs: frame.timestampMs, metrics: metrics)
-        LandmarkJSON.append(frameIndex: frameCount, frame: frame,
-                            face: &jsonFace, hand: &jsonHand, pose: &jsonPose)
-        if multiPerson {
-            LandmarkJSON.appendPeople(frameIndex: frameCount, frame: frame, into: &jsonPeople)
-        } else {
+        let rows = LandmarkJSON.rows(frameIndex: frameCount, frame: frame)
+        jsonFace.append(rows.face)
+        jsonHand.append(rows.hand)
+        jsonPose.append(rows.pose)
+        if let jsonPeople {
+            jsonPeople.append(LandmarkJSON.peopleRow(frameIndex: frameCount, frame: frame))
+        } else if let jsonDepth {
             if frame.depthStatus?.isOn == true { depthUsed = true }
             jsonDepth.append(DepthJSON.row(frameIndex: frameCount, timestampMs: frame.timestampMs,
                                            distance: frame.distanceM, shoulder: frame.shoulderM))
@@ -100,28 +114,35 @@ nonisolated final class LandmarkRecorder {
         frameCount += 1
     }
 
+    /// 録画を閉じる。CSV / JSON の書き込みに失敗しても動画は必ず閉じ（mp4 の末尾を書く），最初のエラーを completion に渡す
     func finish(completion: @escaping @Sendable (Error?) -> Void) {
-        csv.close()
-        metricsCSV.close()
-        do {
-            try LandmarkJSON.write(jsonFace, to: jsonDirectory.appendingPathComponent("\(stem)_face.json"))
-            try LandmarkJSON.write(jsonHand, to: jsonDirectory.appendingPathComponent("\(stem)_hand.json"))
-            try LandmarkJSON.write(jsonPose, to: jsonDirectory.appendingPathComponent("\(stem)_pose.json"))
-            if multiPerson {
-                try LandmarkJSON.write(jsonPeople, to: jsonDirectory.appendingPathComponent("\(stem)_people.json"))
+        let box = ErrorBox()
+        func record(_ body: () throws -> Void) {
+            do { try body() } catch { box.set(error) }
+        }
+        record { try csv.close() }
+        record { try metricsCSV.close() }
+        record { try jsonFace.close() }
+        record { try jsonHand.close() }
+        record { try jsonPose.close() }
+        if let jsonPeople { record { try jsonPeople.close() } }
+        let fm = FileManager.default
+        let depthURL = jsonDirectory.appendingPathComponent(DepthJSON.fileName(stem: stem))
+        if let jsonDepth, depthUsed {
+            record {
+                try jsonDepth.close()
+                if fm.fileExists(atPath: depthURL.path) { try fm.removeItem(at: depthURL) }
+                try fm.moveItem(at: jsonDepth.url, to: depthURL)
             }
-            let depthURL = jsonDirectory.appendingPathComponent(DepthJSON.fileName(stem: stem))
-            if !multiPerson && depthUsed {
-                try LandmarkJSON.write(jsonDepth, to: depthURL)
-            } else {
-                // 同じ名前で深度なしに処理し直したとき，古い距離を再生しないように消す（Python 版と同じ）
-                try? FileManager.default.removeItem(at: depthURL)
+        } else {
+            if let jsonDepth {
+                try? jsonDepth.close()
+                try? fm.removeItem(at: jsonDepth.url)
             }
-        } catch {
-            completion(error); return
+            // 同じ名前で深度なしに処理し直したとき，古い距離を再生しないように消す（Python 版と同じ）
+            try? fm.removeItem(at: depthURL)
         }
         let group = DispatchGroup()
-        let box = ErrorBox()
         for w in [raw, overlay, skeleton] {
             group.enter()
             w.finish { e in
@@ -272,38 +293,61 @@ nonisolated final class LandmarkCSVWriter {
         pose = try open("\(stem)_pose.csv", header: Self.poseHeader)
     }
 
+    /// 最初の書き込みの失敗（以後は書かない．close で投げる）
+    private var error: Error?
+
+    /// 書き込みの失敗（ディスクの空き不足など）は FileHandle.write(_:) だと Objective-C の例外で落ちるので，
+    /// write(contentsOf:) で受けて close で知らせる
     func append(frameIndex: Int, frame: LandmarkFrame) {
-        face.write(Data((Self.faceRow(frameIndex: frameIndex, frame: frame) + "\n").utf8))
-        hand.write(Data((Self.handRow(frameIndex: frameIndex, frame: frame) + "\n").utf8))
-        pose.write(Data((Self.poseRow(frameIndex: frameIndex, frame: frame) + "\n").utf8))
+        guard error == nil else { return }
+        do {
+            try face.write(contentsOf: Data((Self.faceRow(frameIndex: frameIndex, frame: frame) + "\n").utf8))
+            try hand.write(contentsOf: Data((Self.handRow(frameIndex: frameIndex, frame: frame) + "\n").utf8))
+            try pose.write(contentsOf: Data((Self.poseRow(frameIndex: frameIndex, frame: frame) + "\n").utf8))
+        } catch {
+            self.error = error
+        }
     }
 
-    func close() {
+    func close() throws {
         for fh in [face, hand, pose] { try? fh.close() }
+        if let error { throw error }
     }
 }
 
 /// video2landmark の save2json.py と同じ構造（未検出は null，hand は left / right キー）。
 nonisolated enum LandmarkJSON {
-    static func append(frameIndex: Int, frame: LandmarkFrame,
-                       face: inout [[String: Any]], hand: inout [[String: Any]], pose: inout [[String: Any]]) {
+    /// 1 フレーム分の face / hand / pose の JSON の要素
+    static func rows(frameIndex: Int, frame: LandmarkFrame) -> (face: [String: Any], hand: [String: Any], pose: [String: Any]) {
         func xyz(_ lms: [Landmark], count: Int) -> Any {
             guard lms.count == count else { return NSNull() }
             return lms.map { ["x": $0.x, "y": $0.y, "z": $0.z] }
         }
-        face.append(["frame": frameIndex, "timestamp_ms": frame.timestampMs,
-                     "landmarks": xyz(frame.face, count: LandmarkFrame.faceCount)])
-        hand.append(["frame": frameIndex, "timestamp_ms": frame.timestampMs,
-                     "left": xyz(frame.leftHand, count: LandmarkFrame.handCount),
-                     "right": xyz(frame.rightHand, count: LandmarkFrame.handCount)])
         let p: Any = frame.pose.count == LandmarkFrame.poseCount
             ? frame.pose.map { ["x": $0.x, "y": $0.y, "z": $0.z, "visibility": $0.visibility] }
             : NSNull()
-        pose.append(["frame": frameIndex, "timestamp_ms": frame.timestampMs, "landmarks": p])
+        return (face: ["frame": frameIndex, "timestamp_ms": frame.timestampMs,
+                       "landmarks": xyz(frame.face, count: LandmarkFrame.faceCount)],
+                hand: ["frame": frameIndex, "timestamp_ms": frame.timestampMs,
+                       "left": xyz(frame.leftHand, count: LandmarkFrame.handCount),
+                       "right": xyz(frame.rightHand, count: LandmarkFrame.handCount)],
+                pose: ["frame": frameIndex, "timestamp_ms": frame.timestampMs, "landmarks": p])
+    }
+
+    static func append(frameIndex: Int, frame: LandmarkFrame,
+                       face: inout [[String: Any]], hand: inout [[String: Any]], pose: inout [[String: Any]]) {
+        let r = rows(frameIndex: frameIndex, frame: frame)
+        face.append(r.face)
+        hand.append(r.hand)
+        pose.append(r.pose)
     }
 
     /// 複数人モード：全員分（先頭が中央の人物）を 1 行にまとめる。人物番号と枠があれば "slot" / "bbox" / "world" も書く
     static func appendPeople(frameIndex: Int, frame: LandmarkFrame, into rows: inout [[String: Any]]) {
+        rows.append(peopleRow(frameIndex: frameIndex, frame: frame))
+    }
+
+    static func peopleRow(frameIndex: Int, frame: LandmarkFrame) -> [String: Any] {
         func person(_ f: LandmarkFrame) -> [String: Any] {
             func xyz(_ lms: [Landmark], count: Int) -> Any {
                 guard lms.count == count else { return NSNull() }
@@ -329,12 +373,70 @@ nonisolated enum LandmarkJSON {
             return d
         }
         let people = frame.allPeople
-        rows.append(["frame": frameIndex, "timestamp_ms": frame.timestampMs, "people": people.map(person)])
+        return ["frame": frameIndex, "timestamp_ms": frame.timestampMs, "people": people.map(person)]
     }
 
+    /// まとめて書く（以前の録画の書き方．逐次書き出しの照合用）
     static func write(_ rows: [[String: Any]], to url: URL) throws {
         let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: url)
+    }
+}
+
+/// JSON の配列をファイルへ 1 要素ずつ書き足す（録画の全フレームをメモリに溜めないため）。
+/// "[" を書いて開き，要素を 1 行に 1 つ（キーは並べ替え）書き，close で "]" を書いて閉じる。
+/// 書き込みの失敗は最初の 1 つを覚えて以後は書かず，close で投げる。JSON にできない要素（NaN・無限大．
+/// JSONSerialization は Objective-C の例外で落ちる）は null を書いてエラーにする
+nonisolated final class JSONArrayFileWriter {
+    let url: URL
+    private let handle: FileHandle
+    private var count = 0
+    private var closed = false
+    private var error: Error?
+
+    init(url: URL) throws {
+        self.url = url
+        try Data("[".utf8).write(to: url)
+        handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+    }
+
+    func append(_ element: Any) {
+        guard error == nil, !closed else { return }
+        var data: Data
+        if JSONSerialization.isValidJSONObject([element]) {
+            do {
+                data = try JSONSerialization.data(withJSONObject: element, options: [.sortedKeys, .fragmentsAllowed])
+            } catch {
+                self.error = error
+                return
+            }
+        } else {
+            data = Data("null".utf8)
+            error = NSError(domain: "MotionLandmarker", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "\(url.lastPathComponent) の \(count) 番目の要素を JSON にできません（有限でない数値など）"])
+        }
+        data.insert(contentsOf: Data((count == 0 ? "\n" : ",\n").utf8), at: 0)
+        do {
+            try handle.write(contentsOf: data)
+            count += 1
+        } catch {
+            self.error = error
+        }
+    }
+
+    /// 配列を閉じる（2 回目以降は何もしない）
+    func close() throws {
+        guard !closed else { return }
+        closed = true
+        var closeError: Error?
+        do {
+            try handle.write(contentsOf: Data((count == 0 ? "]\n" : "\n]\n").utf8))
+        } catch {
+            closeError = error
+        }
+        try? handle.close()
+        if let e = self.error ?? closeError { throw e }
     }
 }
 
@@ -354,11 +456,18 @@ nonisolated final class MetricsCSVWriter {
         try handle.seekToEnd()
     }
 
+    private var error: Error?
+
     func append(frameIndex: Int, timestampMs: Int, metrics: [MetricKind: Double]) {
+        guard error == nil else { return }
         var cols = ["\(frameIndex)", "\(timestampMs)"]
         for k in Self.columns { cols.append(metrics[k].map { "\($0)" } ?? "") }
-        handle.write(Data((cols.joined(separator: ",") + "\n").utf8))
+        // FileHandle.write(_:) は失敗すると Objective-C の例外で落ちるので write(contentsOf:) で受ける
+        do { try handle.write(contentsOf: Data((cols.joined(separator: ",") + "\n").utf8)) } catch { self.error = error }
     }
 
-    func close() { try? handle.close() }
+    func close() throws {
+        try? handle.close()
+        if let error { throw error }
+    }
 }
