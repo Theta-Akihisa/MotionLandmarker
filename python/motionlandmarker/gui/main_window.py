@@ -273,9 +273,16 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("MotionLandmarker")
         self.settings = QSettings(ORG, APP)
         self.output_root = Path(self.settings.value("outputRoot", str(default_output_root())))
-        self.person_mode = int(self.settings.value("personMode", MODE_SINGLE))
+        # 設定は手で書き換えられたり古い版のものだったりするので，想定外の値なら既定値を使う
+        self.person_mode = self._int_setting("personMode", MODE_SINGLE)
+        if self.person_mode not in MODE_LABELS:
+            self.person_mode = MODE_SINGLE
         self.live_style = self.settings.value("liveStyle", "overlay")
+        if self.live_style not in dict(STYLES):
+            self.live_style = "overlay"
         self.metric_mode = self.settings.value("metricMode", "upperBody")
+        if self.metric_mode not in M.MODES:
+            self.metric_mode = "upperBody"
         self.draw_options = DrawOptions()
         self.history = M.History()
         # 複数人モード：人物番号ごとの履歴（毎フレーム全員分を積む．いない人は NaN）
@@ -317,7 +324,7 @@ class MainWindow(QMainWindow):
         self.camera.error.connect(self._on_camera_error)
 
         self._build_ui()
-        self._apply_scale(int(self.settings.value("uiScaleStep", 0)))
+        self._apply_scale(self._int_setting("uiScaleStep", 0))
         self._refresh_cameras()
         self._refresh_last_recording()
         QMetaObject.invokeMethod(w, "warm_up", Qt.ConnectionType.QueuedConnection)
@@ -330,6 +337,13 @@ class MainWindow(QMainWindow):
         self.chart_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.chart_timer.timeout.connect(self._tick_charts)
         self.chart_timer.start(int(1000 / CHART_HZ))
+
+    def _int_setting(self, key: str, default: int) -> int:
+        """設定の整数値．数値として読めなければ既定値."""
+        try:
+            return int(self.settings.value(key, default))
+        except (TypeError, ValueError):
+            return default
 
     # ---------------------------------------------------------------- UI
     def _build_ui(self):
@@ -516,7 +530,7 @@ class MainWindow(QMainWindow):
         self.hsplit = QSplitter(Qt.Orientation.Horizontal)
         self.hsplit.addWidget(column_scroll); self.hsplit.addWidget(graph_scroll)
         self.hsplit.setStretchFactor(1, 1)
-        self.hsplit.setSizes([int(self.settings.value("columnWidth", 270)), 900])
+        self.hsplit.setSizes([self._int_setting("columnWidth", 270), 900])
         self.hsplit.splitterMoved.connect(lambda *_: self.settings.setValue("columnWidth", self.hsplit.sizes()[0]))
         gl.addWidget(self.hsplit, 1)
 
@@ -527,7 +541,7 @@ class MainWindow(QMainWindow):
         self.vsplit = QSplitter(Qt.Orientation.Vertical)
         self.vsplit.addWidget(self.video); self.vsplit.addWidget(lower)
         self.vsplit.setStretchFactor(1, 1)
-        self.vsplit.setSizes([int(self.settings.value("videoHeight", 360)), 600])
+        self.vsplit.setSizes([self._int_setting("videoHeight", 360), 600])
         self.vsplit.splitterMoved.connect(lambda *_: self.settings.setValue("videoHeight", self.vsplit.sizes()[0]))
         root.addWidget(self.vsplit, 1)
         self.setCentralWidget(central)
