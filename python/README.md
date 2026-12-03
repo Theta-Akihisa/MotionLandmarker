@@ -183,6 +183,36 @@ Apple Machine Learning Research Model License で，**非営利の研究目的�
 - カメラの許可は Windows の「設定 > プライバシーとセキュリティ > カメラ」で，デスクトップアプリに許可されている必要があります
 - `uv sync` が失敗する場合は，Python 3.12 が取得できているか（`uv python list`）とネットワーク（プロキシ）を確認してください
 
+## テスト
+
+テストは `tests/` にあり，pytest（uv の dev 依存）で走らせます．`uv sync` は dev 依存も入れます．
+
+```bash
+cd MotionLandmarker/python
+uv run pytest                                                   # 全部（M5 で約 1 分）
+uv run pytest -m "not models and not depth and not recordings"  # 速いものだけ（約 10 秒）
+uv run pytest -m models                                         # 印を付けたものだけ
+```
+
+既定では全部のテストを走らせます．モデルや録画が無い環境では，そのテストは skip になります
+（複数人モードと深度推定のテストは `uv sync --extra multi --extra depth` で入れた環境で走ります．
+`--extra` を付けずに `uv sync` すると multi / depth の依存は外れます）．
+
+| 印 | 内容 | 必要なもの |
+|------|------|------|
+| （なし） | 正規化の不変性と照合データ（`fixtures/normalize_cases.json`）との一致，深度の計算（合成した深度マップ），タイルの並べ方，人物番号，録画の書き出しと読み込みの往復，`ML_DEPTH=off`，画面の部品 | なし（モデルを読まない） |
+| `models` | MediaPipe / YOLO で ultralytics 同梱の `bus.jpg` を処理する．人数の切り替え（本物のワーカー） | `--extra multi`，モデル（初回にダウンロード） |
+| `depth` | Depth Pro 2 で推定する（距離，1人モードの深度の画像，別スレッドの推定） | `--extra depth`，重み（初回にダウンロード）．`ML_DEPTH=off` のシェルでは skip |
+| `recordings` | `~/Documents/MotionLandmarker/results_data/video_raw/` の録画（`live_20260905_214533_raw.mp4`，`LISTEN2_raw.mp4`）を短く切り出して処理する | その録画（無ければ skip） |
+
+印は重ねて付けています（録画を YOLO で処理するテストは `recordings` と `models`）．テストは次のことを守ります．
+
+- 画面は offscreen（`QT_QPA_PLATFORM=offscreen`）で出しません．カメラは開きません（一覧を空にし，作った直後に止める）
+- 設定（QSettings）は一時的な INI に差し替え，ユーザーの設定を読み書きしません．保存先も一時フォルダです
+- 録画は読むだけで，切り出した動画や処理の出力は pytest の一時フォルダに書きます．画像やスクリーンショットは保存しません
+- 照合データ `fixtures/normalize_cases.json` は書き換えません（`scripts/make_normalize_fixture.py` と同じ計算で作り直せることを一時フォルダで確かめます）．
+  正規化の仕様を変えたら照合データを作り直してください
+
 ## 構成
 
 | ファイル | 内容 |
@@ -197,4 +227,5 @@ Apple Machine Learning Research Model License で，**非営利の研究目的�
 | `motionlandmarker/pipeline.py` | 検出 → 指標 → 描画 → 録画の流れ |
 | `motionlandmarker/importer.py` | 動画ファイルの処理 |
 | `motionlandmarker/gui/` | PySide6 の GUI（カメラ，ワーカー，グラフ，映像表示，メインウィンドウ） |
+| `tests/` | pytest のテスト（[テスト](#テスト)）．`conftest.py` に共通の fixture（offscreen の画面，一時的な設定，カメラを開かない） |
 | `motionlandmarker/resources/` | アプリのアイコン（Swift 版と同じ図柄．macOS は `.png`，Windows は `.ico`．PyInstaller の `--icon` にも使える） |
