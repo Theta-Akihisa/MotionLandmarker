@@ -86,8 +86,9 @@ nonisolated enum SidecarBootstrap {
     /// `uv sync` を実行して依存関係を揃える（初回は数十秒かかる）。
     /// withDepth は深度推定の任意の依存関係（extra "depth"：depth_pro_2）も入れるか。uv sync は指定しない extra を
     /// 取り除くので，一度入れたら同期のたびに指定する（呼び出し側が hasDepthExtra と設定から決める）。
-    /// 深度推定を禁止しているとき（DepthPolicy）は指定しても入れない
-    static func sync(uv: URL, project: URL, withDepth: Bool = false) throws {
+    /// 深度推定を禁止しているとき（DepthPolicy）は指定しても入れない。
+    /// timeout 秒で終わらなければ（ネットワークが止まっているなど）止めて失敗にする
+    static func sync(uv: URL, project: URL, withDepth: Bool = false, timeout: TimeInterval = 900) throws {
         let p = Process()
         p.executableURL = uv
         var arguments = ["sync", "--project", project.path, "--python", "3.12"]
@@ -102,11 +103,32 @@ nonisolated enum SidecarBootstrap {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         try p.run()
-        let out = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+        // 出力は別のスレッドで読み切る（読み終わりを待つと期限で止められない）
+        let output = SyncOutput()
+        DispatchQueue.global().async { output.finish(pipe.fileHandleForReading.readDataToEndOfFile()) }
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            if exited.wait(timeout: .now() + 5) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+            throw SidecarError.syncFailed("uv sync が \(Int(timeout)) 秒で終わらないので止めました\n" + output.text(wait: 2))
+        }
         if p.terminationStatus != 0 {
-            throw SidecarError.syncFailed(String(data: out, encoding: .utf8) ?? "")
+            throw SidecarError.syncFailed(output.text(wait: 5))
+        }
+    }
+
+    /// 前回の同期でできた環境（.venv に MediaPipe が入っている）があるか。同期に失敗しても，あればそれで起動する
+    static func hasUsableEnvironment(project: URL) -> Bool {
+        let fm = FileManager.default
+        let venv = project.appendingPathComponent(".venv", isDirectory: true)
+        guard fm.isExecutableFile(atPath: venv.appendingPathComponent("bin/python").path) else { return false }
+        let lib = venv.appendingPathComponent("lib", isDirectory: true)
+        guard let pythons = try? fm.contentsOfDirectory(atPath: lib.path) else { return false }
+        return pythons.contains { python in
+            python.hasPrefix("python") && fm.fileExists(atPath: lib.appendingPathComponent(python)
+                .appendingPathComponent("site-packages/mediapipe/__init__.py").path)
         }
     }
 
@@ -161,6 +183,25 @@ nonisolated enum SidecarBootstrap {
         env["PYTHONUNBUFFERED"] = "1"
         if depthDisabled { env["ML_DEPTH"] = "off" }
         return env
+    }
+}
+
+/// uv sync の出力（読み取りのスレッドが書き，呼び出し側が読む）
+nonisolated private final class SyncOutput: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var data = Data()
+
+    func finish(_ d: Data) {
+        lock.lock(); data = d; lock.unlock()
+        done.signal()
+    }
+
+    /// 読み終わりを最長 wait 秒待って，出力を文字列で返す
+    func text(wait: TimeInterval) -> String {
+        if done.wait(timeout: .now() + wait) == .success { done.signal() }
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
     }
 }
 

@@ -609,18 +609,28 @@ final class AppState {
                 let reinstall = !disabled && defaults.bool(forKey: DepthPolicy.reinstallDefaultsKey)
                 let withDepth = !disabled && (wantsDepth || hadDepth || reinstall)
                 var depthError: String?
+                var syncNote: String?
                 do {
-                    try SidecarBootstrap.sync(uv: uv, project: project, withDepth: withDepth)
-                    if withDepth { defaults.removeObject(forKey: DepthPolicy.reinstallDefaultsKey) }
-                } catch where withDepth {
-                    depthError = "深度推定の依存関係を入れられません: \(error.localizedDescription)"
-                    try SidecarBootstrap.sync(uv: uv, project: project)
+                    do {
+                        try SidecarBootstrap.sync(uv: uv, project: project, withDepth: withDepth)
+                        if withDepth { defaults.removeObject(forKey: DepthPolicy.reinstallDefaultsKey) }
+                    } catch where withDepth {
+                        depthError = "深度推定の依存関係を入れられません: \(error.localizedDescription)"
+                        try SidecarBootstrap.sync(uv: uv, project: project)
+                    }
+                } catch {
+                    // 同期できなくても（オフラインなど），前回の同期でできた環境があればそれで起動する（uv run に同期させない）
+                    guard SidecarBootstrap.hasUsableEnvironment(project: project) else { throw error }
+                    syncNote = "Python 依存関係を同期できなかったため，前回の環境で起動しました: "
+                        + String(error.localizedDescription.prefix(300))
                 }
                 if disabled && hadDepth { defaults.set(true, forKey: DepthPolicy.reinstallDefaultsKey) }
                 let failure = depthError
+                let note = syncNote
                 await MainActor.run {
-                    self.launch(uv: uv, project: project)
+                    self.launch(uv: uv, project: project, noSync: note != nil)
                     if let failure { self.depthFailure = failure }
+                    if let note { self.statusMessage = note }
                 }
             } catch {
                 await MainActor.run {

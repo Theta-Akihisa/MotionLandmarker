@@ -483,6 +483,34 @@ nonisolated enum SelfCheck {
         try? FileManager.default.createDirectory(at: pkg, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: pkg.appendingPathComponent("__init__.py").path, contents: Data())
         check(!before && SidecarBootstrap.hasDepthExtra(project: tmp), "深度：.venv に depth_pro_2 があるかの判定")
+        checkSyncFallback(check)
+    }
+
+    /// uv sync の期限と，同期に失敗したときに使える前回の環境の判定（一時ディレクトリの偽の uv と .venv で確かめる）
+    private static func checkSyncFallback(_ check: (Bool, String) -> Void) {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("ml_sync_selftest_\(getpid())")
+        defer { try? fm.removeItem(at: tmp) }
+        let site = tmp.appendingPathComponent(".venv/lib/python3.12/site-packages")
+        try? fm.createDirectory(at: site, withIntermediateDirectories: true)
+        let before = SidecarBootstrap.hasUsableEnvironment(project: tmp)
+        try? fm.createDirectory(at: tmp.appendingPathComponent(".venv/bin"), withIntermediateDirectories: true)
+        fm.createFile(atPath: tmp.appendingPathComponent(".venv/bin/python").path, contents: Data("#!/bin/sh\n".utf8),
+                      attributes: [.posixPermissions: 0o755])
+        let mp = site.appendingPathComponent("mediapipe")
+        try? fm.createDirectory(at: mp, withIntermediateDirectories: true)
+        fm.createFile(atPath: mp.appendingPathComponent("__init__.py").path, contents: Data())
+        check(!before && SidecarBootstrap.hasUsableEnvironment(project: tmp), "同期：前回の環境（.venv に MediaPipe）があるかの判定")
+        // 終わらない uv sync は期限で止めて失敗にする
+        let fakeUV = tmp.appendingPathComponent("uv")
+        fm.createFile(atPath: fakeUV.path, contents: Data("#!/bin/sh\necho syncing\nexec sleep 30\n".utf8),
+                      attributes: [.posixPermissions: 0o755])
+        let start = Date()
+        var message = ""
+        do { try SidecarBootstrap.sync(uv: fakeUV, project: tmp, timeout: 1) } catch { message = error.localizedDescription }
+        let elapsed = Date().timeIntervalSince(start)
+        check(elapsed < 10 && message.contains("終わらない") && message.contains("syncing"),
+              "同期：uv sync が期限で終わらなければ止めて失敗にする（出力も残す）")
     }
 
     /// 1 人モードの深度の画像（"depth_preview"：JPEG の base64，"depth_range"：[近, 遠]）の読み込みと見出し
