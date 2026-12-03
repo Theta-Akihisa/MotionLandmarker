@@ -98,7 +98,8 @@ class Pipeline:
             if self._depth_async is not None:
                 # ここ（ロックの中）では待たない．終わるのを待つのは close() で
                 self._depth_async.close()
-                self._closed_estimators.append(self._depth_async)
+                # 終わったものは持たない（最後の深度マップを抱えたまま残さない）
+                self._closed_estimators = [e for e in self._closed_estimators if not e.close()] + [self._depth_async]
                 self._depth_async = None
             self._depth_model = None
             self.detector.clear_geometry()
