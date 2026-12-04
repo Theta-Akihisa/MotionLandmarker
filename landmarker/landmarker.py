@@ -433,9 +433,13 @@ class MultiDetector:
         return people[0], people[1:]
 
     def close(self):
-        for lm, _ in self.holistics.values():
-            lm.close()
-        self.holistics.clear()
+        """閉じる（モードの切り替え・検出器の作り直しで差し替えるとき）．MPS は深度推定のスレッドと同時に使えないので，
+        YOLO のモデルを手放すのも GPU のロックの中で行う（閉じた後は使わない）."""
+        with D.gpu_lock(self.device):
+            for lm, _ in self.holistics.values():
+                lm.close()
+            self.holistics.clear()
+            self.yolo = None
 
 
 class DepthRunner:
@@ -455,6 +459,7 @@ class DepthRunner:
         self.previewed = None       # 最後に深度の画像を作った深度マップ（同じ深度マップから作り直さない）
         self.error = None           # 使えない理由（オンにできなかったとき）
         self.estimator = None       # D.DepthEstimator（カメラ映像）
+        self.closed_estimators = []  # 止めた推定器（推定中なら終わってから止まる．終了時に待つ）
         self.model = None           # D.DepthModel（動画の処理）
         self.sync_ms = 0.0
         self.needed = True          # 人どうしの切り出しが重なっているか（複数人モードの推定の間隔）
@@ -471,7 +476,9 @@ class DepthRunner:
         self.previewed = None       # 設定を変えたら，次の深度マップから（今の深度マップでも）作り直す
         if not on:
             if self.estimator is not None:
+                # ここでは待たない（応答を遅らせない）．終わるのを待つのは close() で（Python 版 pipeline と同じ）
                 self.estimator.close()
+                self.closed_estimators = [e for e in self.closed_estimators if e.alive()] + [self.estimator]
                 self.estimator = None
             self.model = None
             return {"depth": self.status()}
@@ -547,10 +554,17 @@ class DepthRunner:
         jpeg, rng = p
         return {"depth_preview": base64.b64encode(jpeg).decode("ascii"), "depth_range": rng}
 
-    def close(self):
+    def close(self, timeout: float = 10.0):
+        """終了時：推定のスレッドを止め，終わるのを最長 timeout 秒待つ（推定中ならそれが終わってから止まる）."""
         if self.estimator is not None:
             self.estimator.close()
+            self.closed_estimators.append(self.estimator)
             self.estimator = None
+        deadline = time.monotonic() + timeout
+        for e in self.closed_estimators:
+            if not e.close(max(0.0, deadline - time.monotonic())):
+                print("深度推定のスレッドが終わらないまま閉じます", file=sys.stderr, flush=True)
+        self.closed_estimators = []
 
 
 def create_holistic():

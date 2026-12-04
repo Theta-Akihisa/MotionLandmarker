@@ -246,10 +246,19 @@ class DepthEstimator:
             return None
         return d
 
-    def close(self):
+    def close(self, timeout: float | None = None) -> bool:
+        """推定のスレッドを止める．timeout を渡したら終わるまで（最長 timeout 秒）待つ（終わったら True）．
+        推定中・モデルの読み込み中はそれが終わってから止まる（Python 版 depth.DepthEstimator と同じ）."""
         with self._cond:
             self._stop = True
             self._cond.notify()
+        if timeout is not None:
+            self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def alive(self) -> bool:
+        """推定のスレッドがまだ動いているか."""
+        return self._thread.is_alive()
 
     def _run(self):
         try:
