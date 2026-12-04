@@ -107,3 +107,85 @@ def test_warm_up_failure_is_shown_and_retried(make_window, qapp, monkeypatch):
     assert not w.worker_ready and "再試行" in w.status_label.text()
     assert pump(qapp, until=lambda: w.worker_ready, timeout=30)
     assert len(calls) == 2 and w.btn_import.isEnabled()
+
+
+@pytest.mark.parametrize("mode", [MODE_SINGLE, MODE_MULTI, MODE_OVERLAY])
+def test_too_tall_frame_is_rejected_before_detection(fake_detectors, mode):
+    """幅 640 にすると高さが 32767 以上になる画像は，検出器（MediaPipe が落ちる）・深度推定に渡さず ValueError．
+    入力のサイズも覚えない（prepare のダミーが同じ大きさにならないように）．全モード同じ."""
+    from motionlandmarker.pipeline import Pipeline
+    pipe = Pipeline(mode)
+    depth = []
+    pipe._depth_for = lambda bgr, ts: depth.append(bgr.shape) or None
+    pipe.depth_enabled = True
+    pipe.process(_camera(), 0)
+    shapes = list(fake_detectors["shapes"])
+    for h, w in ((1100, 20), (1024, 20), (40000, 640)):
+        with pytest.raises(ValueError, match="大きすぎて"):
+            pipe.process(np.zeros((h, w, 3), np.uint8), 33)
+    assert fake_detectors["shapes"] == shapes and len(depth) == 1
+    assert pipe.frame_size == (640, 480)
+    res = pipe.process(np.zeros((1023, 20, 3), np.uint8), 66)    # 高さ 32736：まだ扱える
+    assert res is not None and fake_detectors["shapes"][-1] == (32736, 640)
+    pipe.close()
+
+
+def test_worker_reports_too_tall_frame(qapp, fake_detectors):
+    """ライブ：極端に縦長のフレームは落ちずに failed で知らせ，busy を下ろす（次のフレームは処理する）."""
+    from motionlandmarker.gui.worker import Worker
+    w = Worker()
+    failed, results = [], []
+    w.failed.connect(failed.append)
+    w.result.connect(results.append)
+    w.busy.set()
+    w.process(np.zeros((1100, 20, 3), np.uint8), 0)
+    assert len(failed) == 1 and "大きすぎて" in failed[0] and not results and not w.busy.is_set()
+    w.busy.set()
+    w.process(_camera(), 33)
+    assert len(results) == 1 and not w.busy.is_set()
+    w.pipeline.close()
+
+
+def test_import_stops_and_closes_recording_on_too_tall_frame(fake_detectors, tmp_path, monkeypatch):
+    """動画の処理：途中で極端に縦長のフレームが来たら例外で止まり，それまでの録画は閉じてある."""
+    import cv2
+    from motionlandmarker.importer import import_video
+    from motionlandmarker.pipeline import Pipeline
+
+    frames = [_camera() for _ in range(5)] + [np.zeros((1100, 20, 3), np.uint8)] + [_camera()]
+
+    class FakeCapture:
+        def __init__(self, path):
+            self.i = 0
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return len(frames)
+            if prop == cv2.CAP_PROP_FPS:
+                return 30.0
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                return self.i * 1000 / 30
+            return 0.0
+
+        def read(self):
+            if self.i >= len(frames):
+                return False, None
+            self.i += 1
+            return True, frames[self.i - 1]
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", FakeCapture)
+    pipe = Pipeline(MODE_SINGLE)
+    with pytest.raises(ValueError, match="大きすぎて"):
+        import_video(tmp_path / "clip.mp4", tmp_path / "out", pipe)
+    assert pipe.recorder is None and pipe._pending_recording is None
+    monkeypatch.undo()
+    cap = cv2.VideoCapture(str(tmp_path / "out" / "video_raw" / "clip_raw.mp4"))
+    assert cap.isOpened() and int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 4     # 先頭フレームは記録に含めない
+    cap.release()
+    pipe.close()

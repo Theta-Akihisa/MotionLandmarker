@@ -18,6 +18,9 @@ from . import metrics as M
 from . import renderer
 
 INFERENCE_WIDTH = 640
+# 検出に使う画像（幅 INFERENCE_WIDTH に縮めたもの）の幅か高さがこれ以上なら処理しない．MediaPipe の中の OpenCV の
+# remap が扱えず（SHRT_MAX 未満の assertion）プロセスごと落ちるため（サイドカー landmarker.py の MAX_DETECTION_SIDE と同じ）
+MAX_DETECTION_SIDE = 32767
 
 
 @dataclass
@@ -170,6 +173,10 @@ class Pipeline:
         h, w = bgr.shape[:2]
         iw = INFERENCE_WIDTH
         ih = max(1, int(round(h * iw / w)))
+        if max(iw, ih) >= MAX_DETECTION_SIDE:
+            # 極端に縦長の画像（幅 640 で高さ 32767 以上）．全モードで検出も深度推定も録画もせず，入力のサイズも覚えない
+            # （覚えると prepare のダミーが同じ大きさになり落ちる）．ライブは Worker.failed，動画の処理は中止になる
+            raise ValueError(f"画像が大きすぎて検出できません（{w}×{h}．検出に使う画像 {iw}×{ih}）")
         small = cv2.resize(bgr, (iw, ih), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         with self.lock:
