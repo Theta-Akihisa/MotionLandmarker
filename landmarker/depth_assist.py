@@ -547,7 +547,8 @@ def preview_jpeg(dm: DepthMap) -> tuple[bytes, list[float]] | None:
 # ---------------------------------------------------------------- 自己チェック（depth_pro_2 も torch も使わない）
 
 def selftest() -> int:
-    """純粋な計算（塗りつぶし，胸の平面，禁止スイッチ）を合成した深度マップで確かめる．失敗の数を返す.
+    """純粋な計算（塗りつぶし，胸の平面，禁止スイッチ）を合成した深度マップで確かめる．カメラの切り替えの制御メッセージ
+    （landmarker.serve）も偽の検出器で確かめる．失敗の数を返す.
     `uv run python depth_assist.py --selftest`（depth_pro_2 が入っていなくても動く）."""
     import os
     failures = 0
@@ -656,8 +657,63 @@ def selftest() -> int:
             os.environ.pop("ML_DEPTH", None)
         else:
             os.environ["ML_DEPTH"] = saved
+    # カメラの切り替え（landmarker.py の制御メッセージ 4）：覚えている距離と肩幅（1 人・複数人の追跡 ID ごと）を捨てる
+    try:
+        _check_camera_changed(check)
+    except Exception as e:
+        check(False, f"カメラの切り替えのチェックを実行できない（{type(e).__name__}: {e}）")
     print("depth selftest:", "all passed" if failures == 0 else f"{failures} failed")
     return failures
+
+
+def _check_camera_changed(check):
+    """landmarker.serve に制御メッセージ 4 を送り，検出器の geometry を捨て，深度の焦点距離を推定し直させるかを確かめる
+    （mediapipe を読み込むが，検出器・YOLO・depth_pro_2 は作らない）."""
+    import io
+    import json
+    import struct
+    import landmarker as L
+
+    for cls in (L.SingleDetector, L.MultiDetector):
+        d = cls.__new__(cls)    # __init__（Holistic・YOLO の読み込み）を通さない
+        d.geometry = (1.5, 0.4, 10) if cls is L.SingleDetector else {1: (1.5, 0.4, 10), 2: (2.0, 0.38, 10)}
+        d.clear_geometry()
+        check(not d.geometry, f"{cls.__name__}.clear_geometry で覚えている距離と肩幅が残らない")
+
+    class FakeDetector:
+        def __init__(self):
+            self.cleared = 0
+
+        def clear_geometry(self):
+            self.cleared += 1
+
+        def close(self):
+            pass
+
+    class FakeDepth:
+        on = True
+        changed = 0
+
+        def camera_changed(self):
+            self.changed += 1
+
+    for mode in (L.MODE_SINGLE, L.MODE_MULTI):
+        made = []
+        saved = L.create_detector
+        L.create_detector = lambda m: made.append(FakeDetector()) or made[-1]
+        try:
+            msgs = b""
+            if mode != L.MODE_SINGLE:
+                msgs += struct.pack(">IQ", 0, mode)
+            msgs += struct.pack(">IQ", 0, L.CAMERA_CHANGED_CONTROL)
+            out, depth = io.StringIO(), FakeDepth()
+            L.serve(io.BytesIO(msgs), out, depth)
+        finally:
+            L.create_detector = saved
+        replies = [json.loads(s) for s in out.getvalue().splitlines()]
+        check(depth.changed == 1 and made and made[-1].cleared == 1 and replies[-1] == {"mode": mode},
+              f"カメラの切り替え（モード {mode}）：深度の焦点距離を推定し直し，検出器の距離と肩幅を捨てる"
+              f"（焦点距離 {depth.changed} 回，geometry {made[-1].cleared if made else None} 回，応答 {replies[-1:]}）")
 
 
 if __name__ == "__main__":

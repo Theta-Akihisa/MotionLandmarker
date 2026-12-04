@@ -18,7 +18,8 @@ Protocol (binary stdin / text stdout):
                           肩幅を捨てる．Python 版 pipeline.reset_tracking と同じ）．応答は {"mode": 今のモード}
                           （作り直せなければ元の検出器のまま {"mode": n, "error": 理由}）
              4          : カメラの切り替え（ライブの深度推定が覚えている焦点距離と前のカメラの深度マップを捨て，次の推定で
-                          焦点距離を推定し直す．Depth Pro 2 の焦点距離は最初の推定を使い回すため）．応答は {"mode": 今のモード}
+                          焦点距離を推定し直す．Depth Pro 2 の焦点距離は最初の推定を使い回すため．検出器が覚えている距離と肩幅も
+                          捨てる）．応答は {"mode": 今のモード}
                           （4 を知らない古い版も同じ応答になる）
              それ以外の値は無視し，今のモードを {"mode": n} で返す（古い版と同じ．3 を知らない古い版もこの応答になる）
   stdout : one JSON object per line
@@ -699,9 +700,11 @@ def serve(stdin, out, depth) -> int:
                 reply(r)
                 continue
             if int(ts) == CAMERA_CHANGED_CONTROL:
-                # 制御メッセージ：カメラの切り替え（深度推定の焦点距離を推定し直す）．検出器・モードは変えない
+                # 制御メッセージ：カメラの切り替え（深度推定の焦点距離を推定し直す）．検出器・モードは変えないが，
+                # 前のカメラで覚えた距離と肩幅（1 人・追跡 ID ごと）は捨てる（新しいカメラで出し続けないように）
                 depth.camera_changed()
-                print("camera changed; depth focal length reset", file=sys.stderr, flush=True)
+                detector.clear_geometry()
+                print("camera changed; depth focal length and held geometry reset", file=sys.stderr, flush=True)
                 reply({"mode": mode})
                 continue
             if int(ts) == RESET_CONTROL:
