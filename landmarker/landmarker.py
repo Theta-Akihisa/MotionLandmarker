@@ -2,6 +2,10 @@
 
 Protocol (binary stdin / text stdout):
   stdin  : [uint32 BE payload_len][uint64 BE timestamp_ms][画像（JPEG．動画ファイルのフレームと深度推定を使うときは BMP．cv2.imdecode で読む）]
+           画像の幅は INFERENCE_WIDTH（640）か，それより小さい動画では元の大きさ．幅が INFERENCE_WIDTH 未満の画像は
+           cv2.resize（INTER_AREA）で幅 INFERENCE_WIDTH に拡大して検出に使い，深度推定は受け取った大きさのまま行う
+           （Python 版 pipeline.py / depth.py と同じ）．幅 INFERENCE_WIDTH 以上の画像はそのまま使う（以前の版のアプリは
+           常に幅 640 で送るので動作は変わらない）
            payload_len == 0 は制御メッセージ．timestamp_ms の値で次のどちらか（どちらも必ず 1 行の応答を返す）:
              1 / 2      : モード番号（1: 1人，2: 複数人）．応答は {"mode": 1|2}
              16〜31     : 深度推定の設定（DEPTH_CONTROL = 16 にビットを足す．bit0: 使う，bit1: 毎フレーム同期して推定する
@@ -74,6 +78,9 @@ MODE_SINGLE = 1
 MODE_MULTI = 2
 # 制御メッセージ：検出器の作り直し（応答は {"mode": 今のモード}）
 RESET_CONTROL = 3
+
+# 検出（Holistic / YOLO）に渡す画像の幅（Python 版 pipeline.INFERENCE_WIDTH と同じ）．これより狭い画像は拡大する
+INFERENCE_WIDTH = 640
 
 # 深度推定の制御メッセージ（16 + ビット．bit0: 使う，bit1: 同期，bit2: 1 人モードの塗りつぶし，bit3: 深度の画像）
 DEPTH_CONTROL = 16
@@ -574,6 +581,16 @@ class DepthRunner:
         self.closed_estimators = []
 
 
+def detection_image(bgr: np.ndarray) -> np.ndarray:
+    """検出に使う画像（BGR）．幅が INFERENCE_WIDTH 未満なら Python 版（pipeline.process）と同じく
+    cv2.resize（INTER_AREA）で幅 INFERENCE_WIDTH に拡大する（高さは縦横比から．Swift 版は幅 640 未満の動画を元の大きさで送る）."""
+    h, w = bgr.shape[:2]
+    if w >= INFERENCE_WIDTH:
+        return bgr
+    ih = max(1, int(round(h * INFERENCE_WIDTH / w)))
+    return cv2.resize(bgr, (INFERENCE_WIDTH, ih), interpolation=cv2.INTER_AREA)
+
+
 def create_holistic():
     return load_model("holistic_landmarker.task", lambda path: vision.HolisticLandmarker.create_from_options(
         vision.HolisticLandmarkerOptions(
@@ -709,7 +726,8 @@ def serve(stdin, out, depth) -> int:
                 # 復号できないフレームでも必ず 1 行返す（呼び出し側が結果を待っているため）
                 line = dumps({"t": ts, **empty_person()})
             else:
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                # 検出は幅 INFERENCE_WIDTH 以上の画像で，深度推定は受け取った画像（元の大きさ）で行う
+                rgb = cv2.cvtColor(detection_image(bgr), cv2.COLOR_BGR2RGB)
                 if last_shape is not None and rgb.shape[:2] != last_shape:
                     print(f"input size changed {last_shape} -> {rgb.shape[:2]}; recreating detector",
                           file=sys.stderr, flush=True)
