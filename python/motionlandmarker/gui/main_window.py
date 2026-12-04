@@ -272,15 +272,17 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("MotionLandmarker")
         self.settings = QSettings(ORG, APP)
-        self.output_root = Path(self.settings.value("outputRoot", str(default_output_root())))
         # 設定は手で書き換えられたり古い版のものだったりするので，想定外の値なら既定値を使う
+        # （INI でカンマを含む値は文字列ではなくリストとして読まれる）
+        output_root = self._str_setting("outputRoot", "")
+        self.output_root = Path(output_root) if output_root else default_output_root()
         self.person_mode = self._int_setting("personMode", MODE_SINGLE)
         if self.person_mode not in MODE_LABELS:
             self.person_mode = MODE_SINGLE
-        self.live_style = self.settings.value("liveStyle", "overlay")
+        self.live_style = self._str_setting("liveStyle", "overlay")
         if self.live_style not in dict(STYLES):
             self.live_style = "overlay"
-        self.metric_mode = self.settings.value("metricMode", "upperBody")
+        self.metric_mode = self._str_setting("metricMode", "upperBody")
         if self.metric_mode not in M.MODES:
             self.metric_mode = "upperBody"
         self.draw_options = DrawOptions()
@@ -344,6 +346,11 @@ class MainWindow(QMainWindow):
             return int(self.settings.value(key, default))
         except (TypeError, ValueError):
             return default
+
+    def _str_setting(self, key: str, default: str) -> str:
+        """設定の文字列の値．文字列でなければ（リストなど）既定値."""
+        v = self.settings.value(key, default)
+        return v if isinstance(v, str) else default
 
     # ---------------------------------------------------------------- UI
     def _build_ui(self):

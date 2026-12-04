@@ -289,3 +289,27 @@ def test_playback_multi_shows_slot_selector(window, qapp, tmp_path):
     w._stop_playback()
     pump(qapp, 0.05)
     assert not w.slot_combo.isVisible()
+
+
+# ---------------------------------------------------------------- 設定の型
+
+def test_settings_of_unexpected_type_fall_back_to_defaults(make_window, monkeypatch, tmp_path, settings_ini):
+    """INI でカンマを含む値（リストとして読まれる）や想定外の値でも起動し，既定値を使う."""
+    import motionlandmarker.gui.main_window as mw
+    default_root = tmp_path / "default_results"
+    monkeypatch.setattr(mw, "default_output_root", lambda: default_root)     # ユーザーの保存先を使わない
+    w = make_window({"outputRoot": ["a", "b"], "liveStyle": ["skeleton", "raw"], "metricMode": ["upperBody", "x"],
+                     "personMode": [1, 2], "uiScaleStep": "big", "columnWidth": ["1", "2"]})
+    # INI に「a, b」と書かれ，リストとして読まれる値で確かめている
+    assert "outputRoot=a, b" in open(settings_ini, encoding="utf-8").read()
+    assert isinstance(w.settings.value("outputRoot"), list) and isinstance(w.settings.value("metricMode"), list)
+    assert w.output_root == default_root
+    assert w.live_style == "overlay" and w.style_buttons["overlay"].isChecked()
+    assert w.metric_mode == "upperBody"
+    assert w.person_mode == MODE_SINGLE
+
+
+def test_settings_strings_are_used(make_window, tmp_path):
+    root = tmp_path / "mine"
+    w = make_window({"outputRoot": str(root), "liveStyle": "skeleton", "metricMode": "arm"})
+    assert w.output_root == root and w.live_style == "skeleton" and w.metric_mode == "arm"
