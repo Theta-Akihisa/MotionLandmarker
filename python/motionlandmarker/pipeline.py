@@ -147,6 +147,10 @@ class Pipeline:
                                    or timestamp_ms < self._depth_last_submit):
             self._depth_async.submit(bgr, timestamp_ms)
             self._depth_last_submit = timestamp_ms
+        if camera_changed:
+            # 印を消費したフレームは深度なしで検出する（GUI のスレッドが reset_focal で前のカメラの深度マップを
+            # 捨てる前にここへ来ると，latest() が前のカメラの深度マップを返し，距離・肩幅を覚え直してしまうため）
+            return None
         return self._depth_async.latest(timestamp_ms)
 
     def _latest_depth_view(self, depth: "D.DepthMap | None") -> D.DepthView:

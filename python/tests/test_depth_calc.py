@@ -357,3 +357,31 @@ def test_pipeline_does_not_submit_first_frame_after_camera_change(monkeypatch):
     p._depth_async = None
     p.depth_enabled = False
     p.close()
+
+
+def test_pipeline_frame_consuming_camera_change_gets_no_depth(monkeypatch):
+    """切り替えの印を消費したフレームでは，まだ捨てられていない前のカメラの深度マップ（latest()）を使わない."""
+    p = Pipeline(MODE_SINGLE)
+    old = object()
+
+    class A:
+        interval_ms = 0
+
+        def submit(self, bgr, ts):
+            pass
+
+        def latest(self, now):
+            return old     # reset_focal がまだ呼ばれていない（前のカメラの深度マップが残っている）
+
+        def reset_focal(self):
+            pass
+    monkeypatch.setattr(D, "enable_gpu_lock", lambda: None)
+    p._depth_async = A()
+    p.depth_enabled = True
+    img = np.zeros((4, 4, 3), np.uint8)
+    p._camera_changed = True       # reset_depth_focal が印を立て，reset_focal を呼ぶ前
+    assert p._depth_for(img, 1000) is None
+    assert p._depth_for(img, 2000) is old
+    p._depth_async = None
+    p.depth_enabled = False
+    p.close()
