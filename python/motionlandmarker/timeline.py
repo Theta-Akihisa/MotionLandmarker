@@ -67,12 +67,23 @@ class Timeline:
                 return None
             kinds = header[2:]
             ts, cols = [], {k: [] for k in kinds}
+            bad = None
             for row in reader:
+                if bad is not None:
+                    raise bad       # 読めない行が最後の行でなかった（途中が壊れている）
                 if len(row) != len(header):
                     continue
-                ts.append(int(row[1]))
-                for k, v in zip(kinds, row[2:]):
-                    cols[k].append(float(v) if v else np.nan)
+                try:
+                    t = int(row[1])
+                    vals = [float(v) if v else np.nan for v in row[2:]]
+                except ValueError as e:
+                    # 落ちた録画の最後の行は数値の途中で切れていることがある．最後の行だけは読めなければ捨てる
+                    # （途中の行を捨てると動画のフレームと行がずれるので，途中の行は従来どおり失敗にする）
+                    bad = e
+                    continue
+                ts.append(t)
+                for k, v in zip(kinds, vals):
+                    cols[k].append(v)
         values = {k: np.array(cols.get(k, []), np.float32) if k in cols else np.full(len(ts), np.nan, np.float32)
                   for k in M.KINDS}
         return cls(np.array(ts, np.int64), values)
@@ -128,6 +139,9 @@ def _opt_float(v) -> float | None:
     return float(v) if isinstance(v, (int, float)) else None
 
 
+_TOKEN_MARGIN = 64      # バッファの終わりからこの文字数以内の失敗は，切れた語の途中かもしれない（それより長い語は無い）
+
+
 def iter_json_array(path: Path, chunk_size: int = 1 << 20):
     """JSON の配列のファイルを 1 要素ずつ読む（全体を一度に Python のオブジェクトにしない）．
     書き方（インデントや改行）は問わない．配列でない・壊れているときは ValueError（json.JSONDecodeError）."""
@@ -174,8 +188,13 @@ def iter_json_array(path: Path, chunk_size: int = 1 << 20):
             while True:
                 try:
                     item, end = decoder.raw_decode(buf, pos)
-                except json.JSONDecodeError:
-                    if fill():          # 要素の途中でバッファが切れている．続きを読んでやり直す
+                except json.JSONDecodeError as e:
+                    # 失敗した位置の後ろに十分な文字があれば，バッファの切れ目ではなくファイルが壊れている．
+                    # 読み足しても同じ位置で失敗するので打ち切る（途中が壊れた大きいファイルで最後まで読み足して
+                    # やり直し続けない）．切れ目で失敗するのは，失敗の位置がバッファの終わりの近く（切れた数値・
+                    # true などの語・\uXXXX）か，文字列が閉じていない（位置は文字列の先頭）ときだけ
+                    truncated = len(buf) - e.pos <= _TOKEN_MARGIN or e.msg.startswith("Unterminated string")
+                    if truncated and fill():    # 要素の途中でバッファが切れている．続きを読んでやり直す
                         continue
                     raise
                 # 数値はバッファの端で切れていても読めてしまう（"1.5e-7" が "1." で切れると 1 と読める）ので，
@@ -185,6 +204,10 @@ def iter_json_array(path: Path, chunk_size: int = 1 << 20):
                     rest += 1
                 if (rest >= len(buf) or buf[rest] not in ",]") and fill():
                     continue
+                if rest >= len(buf) or buf[rest] not in ",]":
+                    # 要素の後ろに区切りが無いままファイルが終わっている（落ちた録画）．最後の要素は数値の途中で
+                    # 切れているかもしれない（"-1e-300" が "-1e" で切れると -1 と読める）ので返さない
+                    raise json.JSONDecodeError("配列が閉じていません", buf, rest)
                 break
             pos = end
             first = False

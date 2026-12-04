@@ -10,7 +10,8 @@ import pytest
 from motionlandmarker import metrics as M
 from motionlandmarker.landmarks import Frame, Person
 from motionlandmarker.recorder import Recorder
-from motionlandmarker.timeline import DepthTrack, PeopleTrack, Timeline, depth_text, recording_parts, variant_path
+from motionlandmarker.timeline import (DepthTrack, PeopleTrack, Timeline, depth_text, iter_json_array, recording_parts,
+                                      variant_path)
 
 from _synth import multi_frame, people, place, skeleton
 
@@ -268,3 +269,121 @@ def test_stale_json_removed_when_reprocessing_starts(tmp_path):
     r = Recorder(tmp_path, "s", SIZE, 30.0, multi_person=True)
     assert not (jd / "s_depth.json").exists()
     r.discard()
+
+
+# ---------------------------------------------------------------- 1 要素ずつ読む JSON（iter_json_array）
+
+def _small_json_text() -> str:
+    """数値の指数・負号・エスケープ・true/false/null・入れ子を含む配列（indent=2 と詰めた書き方を混ぜる）."""
+    items = [
+        {"frame": 0, "v": 1.5e-07, "w": -2.25e+30, "s": "a\"b\\cあ\n", "u": "😀", "n": None},
+        {"frame": 1, "ok": True, "ng": False, "list": [0.0, -0.0, 12345678901234567890, 3.14159], "e": {}},
+        [], {}, 0, -1e-300, "x", None, True, False,
+        {"people": [{"bbox": [0.1, 0.2, 0.3, 0.4], "slot": 2, "world": [{"x": -1.25e-5, "y": 2e10, "z": 0}]}]},
+    ]
+    return "[\n" + ",\n".join(json.dumps(it, indent=2 if i % 2 else None) for i, it in enumerate(items)) + "\n]", items
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3, 7, 64, 1 << 20])
+def test_iter_json_array_buffer_boundaries(tmp_path, chunk):
+    """どのバッファの切れ目でも json.load と同じ要素を返す（数値が切れ目で途中まで読まれない）."""
+    text, items = _small_json_text()
+    p = tmp_path / "a.json"
+    p.write_text(text, encoding="utf-8")
+    assert list(iter_json_array(p, chunk_size=chunk)) == items
+
+
+@pytest.mark.parametrize("chunk", [997, 4096, 1 << 20])
+def test_iter_json_array_recorded_people(tmp_path, chunk):
+    """録画の people.json（Recorder の書き出し．要素が大きいのでバッファは小さすぎないものだけ）."""
+    frames = [multi_frame(people(2, aspect=ASPECT, t=i), i * 33) for i in range(3)]
+    r = _record(tmp_path, "m", frames, multi=True)
+    path = r.json_dir / "m_people.json"
+    with open(path, encoding="utf-8") as f:
+        expected = json.load(f)
+    assert list(iter_json_array(path, chunk_size=chunk)) == expected
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 64])
+def test_iter_json_array_truncated_raises(tmp_path, chunk):
+    """途中で切れたファイル（落ちた録画）は ValueError．切れる前の要素は正しい値のまま返す."""
+    text, items = _small_json_text()
+    body = text.rstrip()
+    p = tmp_path / "t.json"
+    for cut in range(0, len(body) - 1):
+        p.write_text(body[:cut], encoding="utf-8")
+        got = []
+        with pytest.raises(ValueError):
+            for it in iter_json_array(p, chunk_size=chunk):
+                got.append(it)
+        assert got == items[:len(got)], cut
+
+
+def test_iter_json_array_corrupt_middle_stops_early(tmp_path, monkeypatch):
+    """途中が壊れた大きいファイルは，壊れた位置で打ち切る（最後まで読み足して読み直し続けない）."""
+    import motionlandmarker.timeline as tl
+    items = [{"frame": i, "v": [0.123456789 * i] * 8} for i in range(3000)]
+    text = json.dumps(items, indent=2)
+    bad = text.index('"frame": 20,')
+    text = text[:bad] + "@@" + text[bad:]
+    p = tmp_path / "c.json"
+    p.write_text(text, encoding="utf-8")
+    reads = []
+    real_open = open
+
+    class Counting:
+        def __init__(self, f):
+            self.f = f
+
+        def read(self, n):
+            reads.append(n)
+            return self.f.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+    monkeypatch.setattr(tl, "open", lambda *a, **k: Counting(real_open(*a, **k)), raising=False)
+    got = []
+    with pytest.raises(ValueError):
+        for it in iter_json_array(p, chunk_size=4096):
+            got.append(it)
+    assert got == items[:20]
+    assert len(reads) <= 4, len(reads)          # ファイルは約 {len(text) // 4096} 回分の大きさ
+    assert len(text) // 4096 > 50
+
+
+def test_people_track_corrupt_file_is_none(tmp_path):
+    frames = [multi_frame(people(2, aspect=ASPECT, t=i), i * 33) for i in range(5)]
+    r = _record(tmp_path, "m", frames, multi=True)
+    path = r.json_dir / "m_people.json"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text[: len(text) // 2], encoding="utf-8")       # 落ちた録画（閉じていない）
+    assert PeopleTrack.load_for_video(r.overlay_url) is None
+
+
+# ---------------------------------------------------------------- 落ちた録画の metrics CSV
+
+def _replace_value(line: str) -> str:
+    """CSV の行の最後の数値を，数値の途中で切れた形（"1.2e"）にする（列の数は変えない）."""
+    cells = line.split(",")
+    cells[-1] = "1.2e"
+    return ",".join(cells)
+
+
+def test_metrics_csv_last_line_cut_in_number(tmp_path):
+    frames = _single_frames()
+    metrics = [{k: 0.5 for k in M.KINDS} for _ in frames]
+    r = _record(tmp_path, "m", frames, multi=False, metrics=metrics)
+    path = r.csv_dir / "m_metrics.csv"
+    lines = path.read_text(encoding="utf-8").rstrip("\n").split("\n")
+    # 最後の行が数値の途中で切れている（改行も無い）：その行だけ捨てて開ける
+    path.write_text("\n".join(lines[:-1] + [_replace_value(lines[-1])]), encoding="utf-8")
+    tl = Timeline.load_for_video(r.overlay_url)
+    assert len(tl) == len(frames) - 1 and np.all(tl.values[M.KINDS[0]] == 0.5)
+    # 途中の行が読めないのは壊れている（捨てると動画のフレームと行がずれる）
+    path.write_text("\n".join(lines[:2] + [_replace_value(lines[2])] + lines[3:]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        Timeline.load_for_video(r.overlay_url)
