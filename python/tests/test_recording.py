@@ -250,3 +250,21 @@ def test_recording_error_on_first_frame_discards(tmp_path, monkeypatch):
     assert res.recording_error.startswith("ZeroDivisionError") and res.recording_stopped is None
     assert not (tmp_path / "csv" / "s" / "s_pose.csv").exists()
     assert not (tmp_path / "video_raw" / "s_raw.mp4").exists()
+
+
+def test_stale_json_removed_when_reprocessing_starts(tmp_path):
+    """別の人数のモードで処理し直すと，終わる前（途中で落ちた場合）でも古い people.json / depth.json が残らない."""
+    jd = tmp_path / "json" / "s"
+    _record(tmp_path, "s", [multi_frame(people(2, aspect=ASPECT), 0)], multi=True)
+    assert (jd / "s_people.json").exists()
+    r = Recorder(tmp_path, "s", SIZE, 30.0, multi_person=False)       # finish しない（途中で落ちた）
+    assert not (jd / "s_people.json").exists()
+    r.discard()
+    base, hand, face = skeleton(0)
+    p = place(base, hand, face, scale=0.5, off=(0.9, 0.3, 0.0))
+    p.distance_m = 2.0
+    _record(tmp_path, "s", [Frame(0, p)], multi=False, depth_on=True)
+    assert (jd / "s_depth.json").exists()
+    r = Recorder(tmp_path, "s", SIZE, 30.0, multi_person=True)
+    assert not (jd / "s_depth.json").exists()
+    r.discard()

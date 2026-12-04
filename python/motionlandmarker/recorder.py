@@ -198,6 +198,10 @@ class Recorder:
         self._json_pose = open_json("pose")
         self._json_people = open_json("people") if self.multi_person else None
         self._json_depth = None if self.multi_person else open_json("depth")
+        # 同じ名前を別の人数のモードで処理し直すとき，前の録画の people.json（1 人モード）・depth.json（複数人モード）を
+        # 開いた時点で消す（finish の前に落ちても，新しい録画に古い人物の枠や距離を再生しないように）
+        stale = "depth" if self.multi_person else "people"
+        (self.json_dir / f"{stem}_{stale}.json").unlink(missing_ok=True)
 
     def discard(self):
         """書き出しをやめて，この Recorder が書いたファイルを消す（開始の失敗や，記録できたフレームが無いとき）."""
