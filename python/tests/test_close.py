@@ -261,3 +261,22 @@ def test_model_download_rejects_truncated_body(monkeypatch, tmp_path):
     detectors._download("holistic_landmarker.task", target)
     assert target.read_bytes() == b"new-model"
     assert calls and all(t is not None and t > 0 for t in calls)
+
+
+def test_close_still_ends_the_app(make_window, qapp):
+    """画面を先に隠しても，閉じたらアプリのイベントループが終わる（最後のウィンドウが閉じた扱いになる）．すぐに閉じる."""
+    from PySide6.QtCore import QTimer
+    w = make_window()
+    fired = []
+    qapp.lastWindowClosed.connect(lambda: fired.append(1))
+    safety = QTimer()
+    safety.setSingleShot(True)
+    safety.timeout.connect(qapp.quit)       # 終わらなければ 10 秒で抜ける（失敗にする）
+    safety.start(10000)
+    QTimer.singleShot(0, w.close)
+    t0 = time.monotonic()
+    qapp.exec()
+    elapsed = time.monotonic() - t0
+    safety.stop()
+    assert fired and elapsed < 5, elapsed
+    assert not w.wt.thread.isRunning()
