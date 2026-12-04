@@ -215,6 +215,10 @@ class DepthModel:
             self.f_px_full = f * w / dw
         return DepthMap(_clean(depth), f, timestamp_ms)
 
+    def reset_focal(self):
+        """覚えている焦点距離を捨てる（カメラの切り替え．次の推定で推定し直す）．推定と同じスレッドで呼ぶこと."""
+        self.f_px_full, self.full_width = None, None
+
 
 class DepthEstimator:
     """カメラ映像用：別のスレッドで最新のフレームだけを推定する（推定中に来たフレームは最新のもの以外捨てる）."""
@@ -230,6 +234,8 @@ class DepthEstimator:
         self.device = ""
         self.last_ms = 0.0          # 直近の推定にかかった時間
         self.interval_ms = INTERVAL_MS  # 推定の間隔（landmarker.DepthRunner がモードに応じて変える）
+        self._camera_generation = 0     # カメラの切り替えの回数（forget_camera）
+        self._forget_focal = False      # 次の推定の前にモデルの焦点距離を捨てる（推定のスレッドで捨てる）
         self._thread = threading.Thread(target=self._run, name="depth", daemon=True)
         self._thread.start()
 
@@ -237,6 +243,16 @@ class DepthEstimator:
         with self._cond:
             self._pending = (bgr, timestamp_ms)
             self._cond.notify()
+
+    def forget_camera(self):
+        """カメラの切り替え：覚えている焦点距離と前のカメラの深度マップ・待っているフレームを捨てる．
+        焦点距離は推定のスレッドが次の推定の前に捨てる（推定中に捨てると，その推定の終わりに前のカメラの焦点距離を
+        覚え直すため）．推定中だった前のカメラのフレームの結果も使わない."""
+        with self._cond:
+            self._camera_generation += 1
+            self._forget_focal = True
+            self._pending = None
+            self._latest = None
 
     def latest(self, now_ms: int) -> DepthMap | None:
         """now_ms から見て MAX_AGE_MS 以内の深度マップ．無ければ None."""
@@ -276,6 +292,10 @@ class DepthEstimator:
                     return
                 bgr, ts = self._pending
                 self._pending = None
+                generation = self._camera_generation
+                forget, self._forget_focal = self._forget_focal, False
+            if forget:
+                model.reset_focal()
             t = time.monotonic()
             try:
                 d = model.estimate(bgr, ts)
@@ -285,6 +305,8 @@ class DepthEstimator:
                 continue
             self.last_ms = (time.monotonic() - t) * 1000
             with self._lock:
+                if generation != self._camera_generation:
+                    continue        # 推定中にカメラが切り替わった（前のカメラのフレーム．焦点距離は次の推定の前に捨てる）
                 self._latest = d
             # GPU を YOLO と分け合うため，次の推定まで間を空ける（その間に来たフレームは最新のものだけ残る）
             time.sleep(max(0.0, self.interval_ms / 1000 - self.last_ms / 1000))

@@ -34,6 +34,9 @@ class CameraManager {
     @ObservationIgnored private var allVideoDevices: [AVCaptureDevice] = []
     @ObservationIgnored private var currentDeviceIndex = 0
 
+    /// カメラを切り替えた（セッションの入力を入れ替え終わった）ときにメインスレッドで呼ばれる
+    @ObservationIgnored var onCameraChanged: (@MainActor @Sendable () -> Void)?
+
     /// (BGRA ピクセルバッファ, セッション開始からの経過ミリ秒)
     var onFrame: (@Sendable (CVPixelBuffer, Int) -> Void)? {
         get { tap.onFrame }
@@ -145,6 +148,7 @@ class CameraManager {
     private func select(_ nextDevice: AVCaptureDevice) {
         currentDeviceIndex = allVideoDevices.firstIndex(of: nextDevice) ?? 0
         let session = captureSession
+        let notify = onCameraChanged
         sessionQueue.async {
             session.beginConfiguration()
             session.inputs
@@ -155,6 +159,8 @@ class CameraManager {
                 session.addInput(input)
             }
             session.commitConfiguration()
+            // 入力を入れ替えてから知らせる（深度推定の焦点距離を新しいカメラのフレームで推定し直させる）
+            Task { @MainActor in notify?() }
         }
         currentCameraName = nextDevice.localizedName
     }

@@ -375,6 +375,14 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         return waiter.result
     }
 
+    /// カメラを切り替えたことをサイドカーへ知らせる（深度推定の覚えている焦点距離と前のカメラの深度マップを捨てさせる）。
+    /// 推論が空くのを待って送る。応答はモードの切り替えとして扱わない（LandmarkerClient）
+    func notifyCameraChanged() {
+        controlQueue.async { [self] in
+            sendControlWhenIdle { client.sendCameraChanged() }
+        }
+    }
+
     /// 深度推定の設定（画面のチェック）をサイドカーへ送る。応答は onDepthStatus で通知される
     func setDepth(_ config: DepthConfig) {
         controlQueue.async { [self] in

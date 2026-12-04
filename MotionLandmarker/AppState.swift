@@ -393,6 +393,8 @@ final class AppState {
     var importName = ""
     /// 処理スレッドから読むため，メインアクタ外でも安全なフラグにする
     @ObservationIgnored private let importCancel = CancelFlag()
+    /// 動画の処理中にカメラを切り替えた（終わってからサイドカーに知らせる）
+    @ObservationIgnored private var cameraChangedDuringImport = false
 
     /// 再生の世代（setUpPlayback のたびに進める）。非同期の更新（再生状態・長さ・波形・人物・再生位置）は，
     /// 始めたときの世代が今の世代のときだけ反映する（同じ録画を開き直したとき・別の録画に替えたときに古い更新で上書きしない）
@@ -610,6 +612,7 @@ final class AppState {
         guard client == nil, !isStarting else { return }
         isStarting = true
         refreshLastRecording()
+        camera.onCameraChanged = { [weak self] in self?.cameraDidChange() }
         camera.start()
         sidecarState = .preparing("サイドカーを準備中…")
         depthFailure = nil
@@ -939,7 +942,21 @@ final class AppState {
         seek(to: playbackSeconds + Double(frames) / playbackFPS)
     }
 
+    /// カメラを切り替えた：深度推定が覚えている焦点距離（前のカメラのもの）を捨てさせる（次の推定で推定し直す）。
+    /// 動画の処理中は同期の推定を変えないよう，終わってから知らせる。サイドカーの準備ができる前なら何もしない
+    /// （起動・再起動したサイドカーは焦点距離を覚えていない）
+    private func cameraDidChange() {
+        guard let pipeline, sidecarState == .ready else { return }
+        if isImporting { cameraChangedDuringImport = true; return }
+        pipeline.notifyCameraChanged()
+    }
+
     private func finishImport(_ result: Result<VideoImporter.Result, Error>) {
+        if cameraChangedDuringImport {
+            // 処理の後に送り直したカメラ映像用の深度推定の設定（VideoImporter）の後に届く
+            cameraChangedDuringImport = false
+            pipeline?.notifyCameraChanged()
+        }
         if let afterImport {
             // アプリの終了のために中止した：書き出しは終わっているので，再生などはせずに終了を続ける
             self.afterImport = nil

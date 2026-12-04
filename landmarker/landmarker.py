@@ -17,6 +17,9 @@ Protocol (binary stdin / text stdout):
              3          : 検出器の作り直し（動画の処理の前後．今のモードの検出器を作り直し，追跡・人物番号・覚えている距離と
                           肩幅を捨てる．Python 版 pipeline.reset_tracking と同じ）．応答は {"mode": 今のモード}
                           （作り直せなければ元の検出器のまま {"mode": n, "error": 理由}）
+             4          : カメラの切り替え（ライブの深度推定が覚えている焦点距離と前のカメラの深度マップを捨て，次の推定で
+                          焦点距離を推定し直す．Depth Pro 2 の焦点距離は最初の推定を使い回すため）．応答は {"mode": 今のモード}
+                          （4 を知らない古い版も同じ応答になる）
              それ以外の値は無視し，今のモードを {"mode": n} で返す（古い版と同じ．3 を知らない古い版もこの応答になる）
   stdout : one JSON object per line
            {"t": timestamp_ms,
@@ -81,6 +84,8 @@ MODE_SINGLE = 1
 MODE_MULTI = 2
 # 制御メッセージ：検出器の作り直し（応答は {"mode": 今のモード}）
 RESET_CONTROL = 3
+# カメラの切り替えの制御メッセージ（深度推定の焦点距離を推定し直す）
+CAMERA_CHANGED_CONTROL = 4
 
 # 検出（Holistic / YOLO）に渡す画像の幅（Python 版 pipeline.INFERENCE_WIDTH と同じ）．これより狭い画像は拡大する
 INFERENCE_WIDTH = 640
@@ -518,6 +523,15 @@ class DepthRunner:
                 self.last_submit = -10**9
         return {"depth": self.status()}
 
+    def camera_changed(self):
+        """カメラの切り替え：覚えている焦点距離と前のカメラの深度マップを捨てる（次の推定で焦点距離を推定し直す）."""
+        if self.estimator is not None:
+            self.estimator.forget_camera()
+            self.last_submit = -10**9     # 新しいカメラのフレームをすぐ推定する
+        if self.model is not None:
+            self.model.reset_focal()
+        self.previewed = None
+
     def status(self) -> dict:
         """状態（JSON）．on: 使っているか，state: loading（重みの読み込み中）/ ready / error，ms: 直近の推定時間."""
         if not self.on:
@@ -683,6 +697,12 @@ def serve(stdin, out, depth) -> int:
                     detector.clear_geometry()   # 深度推定をやめたら，覚えている距離と肩幅を捨てる
                 print(f"depth -> {r['depth']}", file=sys.stderr, flush=True)
                 reply(r)
+                continue
+            if int(ts) == CAMERA_CHANGED_CONTROL:
+                # 制御メッセージ：カメラの切り替え（深度推定の焦点距離を推定し直す）．検出器・モードは変えない
+                depth.camera_changed()
+                print("camera changed; depth focal length reset", file=sys.stderr, flush=True)
+                reply({"mode": mode})
                 continue
             if int(ts) == RESET_CONTROL:
                 # 制御メッセージ：検出器の作り直し（動画の処理の前後）．Holistic（VIDEO モード）の前フレームの状態，YOLO の追跡，

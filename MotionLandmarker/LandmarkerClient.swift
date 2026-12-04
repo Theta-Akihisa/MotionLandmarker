@@ -262,8 +262,11 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     static let depthSyncDeadline: TimeInterval = 900
     /// 検出器の作り直しの制御メッセージの値（応答は {"mode": 今のモード}．3 を知らない古いサイドカーも同じ応答を返す）
     static let resetDetectorControl = 3
+    /// カメラの切り替えの制御メッセージの値（深度推定の焦点距離を推定し直させる）。応答は {"mode": 今のモード}
+    /// （4 を知らない古いサイドカーも同じ応答を返す）。応答はモードの切り替えとして扱わない（handle(line:)）
+    static let cameraChangedControl = 4
 
-    private enum RequestKind { case frame, mode, reset, depth }
+    private enum RequestKind { case frame, mode, reset, depth, camera }
     private struct InFlight {
         let kind: RequestKind
         let timestampMs: Int
@@ -450,6 +453,7 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         case .mode: what = "モードの切り替え"
         case .reset: what = "検出器の作り直し"
         case .depth: what = "深度推定の設定"
+        case .camera: what = "カメラの切り替えの通知"
         }
         stderrData.append(Data("\n[MotionLandmarker] \(what)が期限までに応答しないので，推論プロセスを終了します\n".utf8))
         lock.unlock()
@@ -506,6 +510,10 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     @discardableResult
     func sendResetDetector() -> Bool { sendControl(.reset, value: Self.resetDetectorControl, deadline: Self.modeDeadline) }
 
+    /// カメラの切り替えを知らせる（サイドカーが深度推定の焦点距離を推定し直す）。応答（{"mode": n}）が来るまで busy
+    @discardableResult
+    func sendCameraChanged() -> Bool { sendControl(.camera, value: Self.cameraChangedControl, deadline: Self.depthDeadline) }
+
     /// 深度推定の設定を送る。応答（{"depth": {...}}）が来るまで busy（同期の設定では重みの読み込みを待つ）
     @discardableResult
     func sendControl(depth: DepthConfig) -> Bool {
@@ -547,6 +555,10 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
             } else if obj["ready"] as? Bool == true {
                 lock.lock(); ready = true; inFlight = nil; lock.unlock()
                 onReady?()
+            } else if locked({ inFlight?.kind }) == .camera, obj["mode"] != nil || obj["depth"] != nil {
+                // カメラの切り替えの通知への応答（{"mode": n}）：モードの切り替え・検出器の作り直しの応答として扱わない
+                // （人物番号を捨てたり，モードの要求の通し番号を進めたりしない）
+                finish {}
             } else if let m = obj["mode"] as? Int {
                 finish { onMode?(m, obj["error"] as? String) }
             } else if obj["depth"] != nil {
