@@ -429,6 +429,9 @@ def test_depth_track_non_finite(tmp_path):
     t = DepthTrack.from_rows([{"frame": float("nan"), "distance_m": 1.5}, {"frame": float("inf"), "shoulder_m": 0.3},
                               {"frame": float("-inf"), "distance_m": float("nan"), "shoulder_m": float("inf")}])
     assert t.at(0) == (1.5, None) and t.at(1) == (None, 0.3) and t.at(2) == (None, None)
+    # float にできない大きな整数（OverflowError にしない．frame は整数なのでそのまま使う）
+    t = DepthTrack.from_rows([{"frame": 10**400, "distance_m": 10**400, "shoulder_m": 0.4}])
+    assert t.at(10**400) == (None, 0.4)
     # ファイルに NaN / Infinity / -Infinity と書かれている（json.load は読める）
     r = _record(tmp_path, "single", _single_frames(), multi=False, depth_on=True)
     (r.json_dir / "single_depth.json").write_text(

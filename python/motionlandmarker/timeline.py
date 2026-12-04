@@ -142,9 +142,19 @@ def _json_points(rows, cols: int) -> np.ndarray:
     return np.array([[r.get(k, 0.0) for k in keys] for r in rows], np.float64)
 
 
+def _finite_number(v) -> bool:
+    """有限の数値か（float にできない大きな整数も有限として扱う．math.isfinite は OverflowError になるので使わない）."""
+    return isinstance(v, int) or (isinstance(v, float) and math.isfinite(v))
+
+
 def _opt_float(v) -> float | None:
-    """数値なら float，それ以外（null，文字列，NaN・無限大）は None（値なし）."""
-    return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else None
+    """数値なら float，それ以外（null，文字列，NaN・無限大，float にできない大きな整数）は None（値なし）."""
+    if not _finite_number(v):
+        return None
+    try:
+        return float(v)
+    except OverflowError:
+        return None
 
 
 _TOKEN_MARGIN = 64      # バッファの終わりからこの文字数以内の失敗は，切れた語の途中かもしれない（それより長い語は無い）
@@ -343,7 +353,7 @@ class DepthTrack:
                 continue
             frame = row.get("frame", i)
             # frame が数値でない・NaN・無限大（手で書き換えたファイルなど）なら行の位置を使う（int() が例外にならないように）
-            if not isinstance(frame, (int, float)) or not math.isfinite(frame):
+            if not _finite_number(frame):
                 frame = i
             # キーの省略と null はどちらも「値なし」
             values[int(frame)] = (
