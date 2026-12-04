@@ -18,7 +18,8 @@ class Worker(QObject):
     ready = Signal()
     mode_changed = Signal(int)
     mode_failed = Signal(int, str)                     # 戻したモード，理由（モードの切り替えの失敗）
-    failed = Signal(str)                               # 準備やフレームの処理の失敗
+    failed = Signal(str)                               # フレームの処理の失敗
+    warm_up_failed = Signal(str)                       # 起動時のモデルの準備（warm_up）の失敗．GUI が後で再試行する
     import_progress = Signal(int, int)
     import_finished = Signal(object, str)              # Recorder | None, error message
     recording_stopped = Signal(object, str)            # Recorder | None, error message
@@ -50,7 +51,7 @@ class Worker(QObject):
             self.pipeline.prepare()
             self.ready.emit()
         except Exception as e:
-            self.failed.emit(str(e))
+            self.warm_up_failed.emit(str(e).strip() or type(e).__name__)
 
     @Slot(object, int)
     def process(self, bgr, ms: int):

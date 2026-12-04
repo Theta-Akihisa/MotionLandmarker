@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
     _set_mode = Signal(int)
     _run_import = Signal(str, str, bool)
     _stop_recording = Signal()
+    WARM_UP_RETRY_MS = 15000        # モデルの準備に失敗したら，この間をおいて再試行する（ダウンロードの失敗など）
 
     def __init__(self):
         super().__init__()
@@ -312,6 +313,7 @@ class MainWindow(QMainWindow):
         w = self.wt.worker
         w.result.connect(self._on_result)
         w.ready.connect(self._on_worker_ready)
+        w.warm_up_failed.connect(self._on_warm_up_failed)
         w.failed.connect(self._on_worker_failed)
         w.mode_changed.connect(self._on_mode_changed)
         w.mode_failed.connect(self._on_mode_failed)
@@ -337,6 +339,10 @@ class MainWindow(QMainWindow):
         if is_multi(self.person_mode):
             self.switching_mode = True
             self._set_mode.emit(self.person_mode)
+
+        self.warm_up_timer = QTimer(self)           # モデルの準備の再試行（_on_warm_up_failed）
+        self.warm_up_timer.setSingleShot(True)
+        self.warm_up_timer.timeout.connect(self._retry_warm_up)
 
         self.chart_timer = QTimer(self)
         self.chart_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -670,6 +676,24 @@ class MainWindow(QMainWindow):
         self.worker_ready = True
         self._update_status()
         self._refresh_buttons()
+
+    def _on_warm_up_failed(self, msg: str):
+        """モデルの準備（読み込み・ダウンロード）に失敗した．理由を出し，間をおいて再試行する."""
+        if self.closing:
+            return
+        sec = self.WARM_UP_RETRY_MS / 1000
+        self.status_label.setText(f"モデルを準備できません（{sec:.0f} 秒後に再試行します）: {msg}")
+        self.status_label.setToolTip(msg)
+        self.status_label.setStyleSheet("color: red")
+        print("warm-up error:", msg, file=sys.stderr, flush=True)
+        self.warm_up_timer.start(self.WARM_UP_RETRY_MS)
+
+    def _retry_warm_up(self):
+        if self.closing or self.worker_ready:
+            return
+        self.status_label.setText("モデルを読み込み中…（再試行）")
+        self.status_label.setStyleSheet("")
+        QMetaObject.invokeMethod(self.wt.worker, "warm_up", Qt.ConnectionType.QueuedConnection)
 
     def _on_worker_failed(self, msg: str):
         self.status_label.setText(f"推論エラー: {msg}")
@@ -1193,6 +1217,7 @@ class MainWindow(QMainWindow):
         self.closing = True
         self.recording = False
         self.chart_timer.stop()
+        self.warm_up_timer.stop()
         self.playback.close()
         self.camera.stop()
         self.hide()             # 待っている間に固まった画面を見せない

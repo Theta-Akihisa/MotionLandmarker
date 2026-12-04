@@ -84,3 +84,26 @@ def test_prepare_uses_last_aspect_and_skips_depth_and_recording(fake_detectors, 
     assert res.recording_error is None and pipe.recorder is not None and pipe.recorder.size == (640, 480)
     pipe.stop_recording()
     assert len(fake_detectors["created"]) == 1               # ダミーで作り直していない
+
+
+def test_warm_up_failure_is_shown_and_retried(make_window, qapp, monkeypatch):
+    """起動時のモデルの準備に失敗したら理由を出し，間をおいて再試行する（成功すれば使えるようになる）."""
+    import motionlandmarker.gui.main_window as mw
+    from motionlandmarker.pipeline import Pipeline
+    from conftest import pump
+    orig = Pipeline.prepare
+    calls = []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("ダウンロードできません")
+        return orig(self)
+
+    monkeypatch.setattr(Pipeline, "prepare", flaky)
+    monkeypatch.setattr(mw.MainWindow, "WARM_UP_RETRY_MS", 300)
+    w = make_window(wait_ready=False)
+    assert pump(qapp, until=lambda: "ダウンロードできません" in w.status_label.text(), timeout=30)
+    assert not w.worker_ready and "再試行" in w.status_label.text()
+    assert pump(qapp, until=lambda: w.worker_ready, timeout=30)
+    assert len(calls) == 2 and w.btn_import.isEnabled()
