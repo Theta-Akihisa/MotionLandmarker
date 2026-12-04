@@ -1236,7 +1236,8 @@ def run() -> int:
     code = app.exec()
     if WorkerThread.any_unfinished():
         # 推論のスレッドが終わらなかった（WorkerThread.stop）．動いている QThread を破棄すると異常終了するので，
-        # Python の終了処理を通さずにプロセスを終える
+        # Python の終了処理を通さずにプロセスを終える．設定（QSettings）は終了処理で書かれないので先に書き出す
+        win.settings.sync()
         sys.stdout.flush(); sys.stderr.flush()
         os._exit(code)
     return code
