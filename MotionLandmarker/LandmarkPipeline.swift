@@ -144,6 +144,9 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// 動画ファイルの 1 フレームの結果を待つ期限（秒）。深度推定を毎フレーム同期で行うと CPU では数秒かかる
     static let fileFrameDeadline: TimeInterval = 30
 
+    /// サイドカーへ圧縮しない画像（BMP）を送るか：動画ファイルのフレームと，深度推定を使うとき
+    static func sendsLossless(fromFile: Bool, depthOn: Bool) -> Bool { fromFile || depthOn }
+
     /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。送れなければ false
     func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int) -> Bool {
         submit(pb, originalMs: ms, fromFile: true)
@@ -158,10 +161,11 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     @discardableResult
     private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> Bool {
         guard client.isReady, !client.isBusy else { return false }
-        // 深度推定を使うときは画素を平均して縮小し，圧縮しない（BMP）で送る。Depth Pro 2 の焦点距離の推定（最初のフレームで
-        // 1 度だけ）が入力の画質に敏感で，粗い縮小と JPEG の圧縮で距離が Python 版（元の画像を INTER_AREA で縮小）より
-        // 大きく出ていたため
-        let lossless = queue.sync { depthConfig.on }
+        // 動画ファイルのフレームと，深度推定を使うときは，画素を平均して縮小し，圧縮しない（BMP）で送る（Python 版は元の画像を
+        // INTER_AREA で縮小して圧縮せずに使う）。Depth Pro 2 の焦点距離の推定（最初のフレームで 1 度だけ）が入力の画質に敏感で，
+        // 粗い縮小と JPEG の圧縮で距離が Python 版より大きく出ていた。1 人モードの Holistic も入力の差で Python 版と違う人を
+        // 選ぶことがあった。カメラ映像（深度推定なし）は従来どおり JPEG
+        let lossless = Self.sendsLossless(fromFile: fromFile, depthOn: queue.sync { depthConfig.on })
         guard let image = FrameEncoder.cgImage(from: pb),
               let jpeg = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return false }
         let wire: Int = queue.sync {

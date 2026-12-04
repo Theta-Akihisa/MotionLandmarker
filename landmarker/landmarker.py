@@ -1,7 +1,7 @@
 """MediaPipe landmark sidecar（1人 / 複数人）.
 
 Protocol (binary stdin / text stdout):
-  stdin  : [uint32 BE payload_len][uint64 BE timestamp_ms][画像（JPEG．深度推定を使うときは BMP．cv2.imdecode で読む）]
+  stdin  : [uint32 BE payload_len][uint64 BE timestamp_ms][画像（JPEG．動画ファイルのフレームと深度推定を使うときは BMP．cv2.imdecode で読む）]
            payload_len == 0 は制御メッセージ．timestamp_ms の値で次のどちらか（どちらも必ず 1 行の応答を返す）:
              1 / 2      : モード番号（1: 1人，2: 複数人）．応答は {"mode": 1|2}
              16〜31     : 深度推定の設定（DEPTH_CONTROL = 16 にビットを足す．bit0: 使う，bit1: 毎フレーム同期して推定する

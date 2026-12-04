@@ -296,6 +296,9 @@ nonisolated enum SelfCheck {
                   && jpg?.0 == UTType.jpeg.identifier && jpg?.1 == 640 && jpg?.2 == 360,
                   "送る画像：深度推定を使うときは BMP（圧縮しない），それ以外は JPEG（幅 640）")
         }
+        check(LandmarkPipeline.sendsLossless(fromFile: true, depthOn: false) && LandmarkPipeline.sendsLossless(fromFile: false, depthOn: true)
+              && !LandmarkPipeline.sendsLossless(fromFile: false, depthOn: false),
+              "送る画像：動画ファイルのフレームは深度推定によらず圧縮しない．カメラ映像は深度推定を使うときだけ")
         let syncReply = DepthStatus(json: ["on": true, "sync": true, "state": "ready"])
         check(syncReply?.sync == true && DepthStatus(json: ["on": false, "error": "x"])?.sync == nil,
               "深度：応答の sync を読む（無ければ nil）")

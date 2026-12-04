@@ -3,7 +3,7 @@
 //  MotionLandmarker
 //
 //  Python (uv) で動く MediaPipe Holistic サイドカーの起動と通信。
-//  stdin: [uint32 BE len][uint64 BE timestamp_ms][画像（JPEG．深度推定を使うときは BMP．cv2.imdecode で読む）]
+//  stdin: [uint32 BE len][uint64 BE timestamp_ms][画像（JPEG．動画ファイルのフレームと深度推定を使うときは BMP．cv2.imdecode で読む）]
 //         len = 0 は制御メッセージ（timestamp の値：1 / 2 はモード，3 は検出器の作り直し，16〜31 は深度推定の設定．DepthConfig）
 //  stdout: 1 行 1 JSON（制御メッセージには必ず 1 行で応答する：{"mode": n} / {"depth": {...}}）
 //
