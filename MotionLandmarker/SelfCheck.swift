@@ -339,6 +339,36 @@ nonisolated enum SelfCheck {
               && area([[10, 20, 30, 41], [50, 60, 70, 80]], to: 2) == [bgr([35, 55])]
               && area([[0, 0, 0, 255, 255, 255, 255]], to: 3) == [bgr([0, 182, 255])],
               "推論用の画像：面積で平均して縮小する（cv2.resize の INTER_AREA と同じ値）")
+        // 2 つの出力（BGRA と YCbCr）のフレームを時刻で合わせる（時刻は 1/600 秒単位の整数で表す）
+        func align(_ main: [Int64], _ second: [Int64]) -> ([Int64?], Int) {
+            var aligner = VideoImporter.PresentationAligner<Int64>()
+            var rest = second[...]
+            let got = main.map { t in
+                aligner.take(CMTime(value: t, timescale: 600)) {
+                    rest.popFirst().map { (CMTime(value: $0, timescale: 600), $0) }
+                }
+            }
+            return (got, aligner.unmatched)
+        }
+        let missingOne = align([0, 20, 40, 60], [0, 40, 60])
+        let extraOne = align([0, 20, 40, 60], [0, 10, 20, 40, 60])
+        let endsEarly = align([0, 20, 40], [0])
+        // 先頭の空の編集のフレーム（時刻 0）は BGRA の側で捨て，YCbCr の側は読み進めて捨てる
+        let afterEmptyEdit = align([780, 790], [0, 780, 790])
+        check(missingOne.0 == [0, nil, 40, 60] && missingOne.1 == 1
+              && extraOne.0 == [0, 20, 40, 60] && extraOne.1 == 0
+              && endsEarly.0 == [0, nil, nil] && endsEarly.1 == 2
+              && afterEmptyEdit.0 == [780, 790] && afterEmptyEdit.1 == 0,
+              "動画の読み出し：YCbCr のフレームが抜けても余分でも，読み進めて BGRA のフレームと同じ時刻に戻す（合わなかった数を数える）")
+        func emptyEdit(_ t: Double, _ end: Double) -> Bool {
+            VideoImporter.isEmptyEditFrame(CMTime(seconds: t, preferredTimescale: 600_000),
+                                           emptyRanges: [CMTimeRange(start: .zero, end: CMTime(seconds: end, preferredTimescale: 1000))],
+                                           frameDuration: 1.0 / 30)
+        }
+        check(emptyEdit(0, 1.3) && !emptyEdit(1.3, 1.3) && !emptyEdit(1.4, 1.3)
+              && emptyEdit(0, 0.02) && !emptyEdit(0.019987, 0.02) && emptyEdit(0, 0.004)
+              && !VideoImporter.isEmptyEditFrame(.zero, emptyRanges: [], frameDuration: 1.0 / 30),
+              "動画の読み出し：先頭の空の編集の区間に返る全画素 0 のフレームを捨てる（区間の終わりの直前の本来のフレームは残す）")
         let taps = InferenceImage.areaTaps(source: 1542, destination: 640)
         check(taps.count == 640 && taps.allSatisfy { abs($0.reduce(0) { $0 + $1.weight } - 1) < 1e-5 }
               && taps.first?.first?.index == 0 && taps.last?.last?.index == 1541,
@@ -1063,7 +1093,7 @@ nonisolated enum SelfCheck {
                                           progress: { done, total in if done % 50 == 0 { print("\(done)/\(total)") } },
                                           isCancelled: { false })
             print("imported stem=\(r.stem) frames=\(r.frames) skipped=\(r.skippedVideoFrames) overlay=\(r.overlayURL.path)"
-                  + (r.depthNote.map { " depth_note=\($0)" } ?? ""))
+                  + (r.depthNote.map { " depth_note=\($0)" } ?? "") + " bgra_fallback=\(r.bgraFallbackFrames)")
         } catch {
             print("import failed: \(error.localizedDescription)")
             // サイドカーが終了していれば，その標準エラーの末尾（onExit）を出してから終わる

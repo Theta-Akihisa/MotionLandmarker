@@ -955,6 +955,7 @@ final class AppState {
             var msg = "\(importName) を処理しました（\(r.frames) フレーム）→ \(outputRoot.path)"
             if r.skippedVideoFrames > 0 { msg += "（動画に書けなかったフレーム \(r.skippedVideoFrames)）" }
             if let note = r.depthNote { msg += "（深度推定は使えませんでした: \(note)）" }
+            if r.bgraFallbackFrames > 0 { msg += "（推論用の画像を YCbCr から作れなかったフレーム \(r.bgraFallbackFrames)）" }
             statusMessage = msg
             lastOverlayURL = r.overlayURL
             lastOutputRoot = outputRoot

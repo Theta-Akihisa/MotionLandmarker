@@ -17,6 +17,8 @@ nonisolated enum VideoImporter {
         let skippedVideoFrames: Int
         /// 深度推定を使う設定だったのに使えなかったときの理由（深度なしで処理を続けた）
         var depthNote: String?
+        /// 推論用の画像を YCbCr から作れなかったフレームの数（BGRA から作った．Python 版と色が少し違う）
+        var bgraFallbackFrames = 0
     }
 
     enum ImportError: LocalizedError {
@@ -49,26 +51,21 @@ nonisolated enum VideoImporter {
             options: [.userInitiated, .idleSystemSleepDisabled], reason: "動画ファイルの処理")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         let asset = AVURLAsset(url: videoURL)
-        guard let track = asset.tracks(withMediaType: .video).first,
-              let reader = try? AVAssetReader(asset: asset) else { throw ImportError.cannotOpen }
-        let total = Int((asset.duration.seconds * Double(track.nominalFrameRate)).rounded())
-        // 書き出す動画・表示の画像は従来どおり BGRA で受け取る（AVFoundation の色の変換．書き出す動画の見た目は変えない）
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-        ])
-        reader.add(output)
+        guard let track = asset.tracks(withMediaType: .video).first else { throw ImportError.cannotOpen }
+        let fps = Double(track.nominalFrameRate)
+        let total = Int((asset.duration.seconds * fps).rounded())
         // サイドカーへ送る推論用の画像は Python 版（OpenCV）に揃える（InferenceImage）。色空間の情報が無い動画は
         // AVFoundation が BT.709 として RGB にするが OpenCV は BT.601 とするので，同じトラックを YCbCr でも受け取り，
         // OpenCV（swscale）と同じ変換表で BT.601 の RGB にする。情報がある動画はその情報に従う（BGRA をそのまま使う）
-        let ext = formatExtensions(of: track)
-        var yuvOutput: AVAssetReaderTrackOutput?
-        if InferenceImage.usesBT601(formatExtensions: ext) {
-            let o = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: InferenceImage.yuvPixelFormat(formatExtensions: ext),
-            ])
-            if reader.canAdd(o) { reader.add(o); yuvOutput = o }
-        }
-        reader.startReading()
+        let info = trackInfo(of: track)
+        let yuvFormat = InferenceImage.usesBT601(formatExtensions: info.formatExtensions)
+            ? InferenceImage.yuvPixelFormat(formatExtensions: info.formatExtensions) : nil
+        // YCbCr の出力を足すと読み出せない動画は，YCbCr なしで開き直す（推論用の画像は BGRA から作る）
+        var opened = try openReader(asset: asset, track: track, yuvFormat: yuvFormat)
+        // 先頭に空の編集がある動画（映像のトラックが 0 秒より後に始まる）では，AVAssetReader が空の区間に全画素 0 の
+        // フレームを 1 枚返す（OpenCV は返さない）。深度推定は最初のフレームで焦点距離を決めて使い回すため，黒い画像から
+        // 決まって動画全体の距離がずれる（LISTEN2 の 2 秒で 0.55 倍）。空の区間のフレームは送らない（Python 版とフレーム数を揃える）
+        let frameDuration = fps > 0 ? 1 / fps : 1.0 / 30
 
         let stem = videoURL.deletingPathExtension().lastPathComponent
         // ライブで使った検出器（Holistic の前フレームの状態・YOLO の追跡・覚えている距離）を持ち込まないよう，処理の前に
@@ -98,18 +95,38 @@ nonisolated enum VideoImporter {
 
         var sent = 0
         var recorderStarted = false
+        // YCbCr の出力のフレームを BGRA のフレームの時刻に合わせる（一度ずれても読み進めて戻す）
+        var aligner = PresentationAligner<CVPixelBuffer>()
+        var bgraFallbackFrames = 0
         do {
-            while let sb = output.copyNextSampleBuffer() {
+            var first = opened.output.copyNextSampleBuffer()
+            if first == nil, opened.yuvOutput != nil, opened.reader.status == .failed {
+                // YCbCr の出力を足した状態で最初のフレームから読み出せなければ，YCbCr なしで開き直す
+                opened.reader.cancelReading()
+                opened = try openReader(asset: asset, track: track, yuvFormat: nil)
+                first = opened.output.copyNextSampleBuffer()
+            }
+            let (reader, output, yuvOutput) = (opened.reader, opened.output, opened.yuvOutput)
+            while let sb = first ?? output.copyNextSampleBuffer() {
+                first = nil
                 if isCancelled() { break }
-                // YCbCr の出力も 1 フレーム進める（同じトラックなので同じ時刻のフレームが来る．来なければ BGRA から作る）
-                let yuv = yuvOutput?.copyNextSampleBuffer()
                 guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
                 let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
                 let ms = Int((pts.seconds * 1000).rounded())
-                let yuvPB = yuv.flatMap { CMSampleBufferGetPresentationTimeStamp($0) == pts ? CMSampleBufferGetImageBuffer($0) : nil }
+                // 同じ時刻の YCbCr のフレーム（無ければ BGRA から作る）
+                let yuvPB = yuvOutput.flatMap { o in
+                    aligner.take(pts) {
+                        while let y = o.copyNextSampleBuffer() {
+                            if let ypb = CMSampleBufferGetImageBuffer(y) { return (CMSampleBufferGetPresentationTimeStamp(y), ypb) }
+                        }
+                        return nil
+                    }
+                }
                 let width = LandmarkPipeline.inferenceWidth
-                guard let payload = yuvPB.flatMap({ InferenceImage.payload(yuv: $0, width: width) })
-                        ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
+                let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width) }
+                if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
+                guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
                 // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
                 // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
                 // （画像の変換に失敗したなど）飛ばす
@@ -138,7 +155,7 @@ nonisolated enum VideoImporter {
             guard sent > 0 else { throw ImportError.noFrames }
         } catch {
             // 失敗しても必ず録画を閉じる（閉じないとレコーダーが付いたまま残り，カメラの映像が書き足され続ける）
-            reader.cancelReading()
+            opened.reader.cancelReading()
             if recorderStarted { _ = stopRecordingAndWait(pipeline) }
             throw error
         }
@@ -147,27 +164,107 @@ nonisolated enum VideoImporter {
         if let error { throw error }
         guard let recorder else { throw ImportError.noFrames }
         return Result(stem: stem, frames: recorder.frameCount, overlayURL: recorder.overlayURL,
-                      skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote)
+                      skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote,
+                      bgraFallbackFrames: bgraFallbackFrames)
     }
 
-    /// トラックの最初の形式の拡張情報（色空間の情報など）。読めなければ nil
-    private static func formatExtensions(of track: AVAssetTrack) -> [String: Any]? {
-        let box = ExtensionsBox()
+    private struct OpenedReader {
+        let reader: AVAssetReader
+        /// 書き出す動画・表示の画像（BGRA．AVFoundation の色の変換．書き出す動画の見た目は変えない）
+        let output: AVAssetReaderTrackOutput
+        /// 推論用の画像（YCbCr．色空間の情報が無い動画だけ）
+        let yuvOutput: AVAssetReaderTrackOutput?
+    }
+
+    /// 読み出しを始める。YCbCr の出力を足すと始められなければ，YCbCr なしで開き直す
+    private static func openReader(asset: AVAsset, track: AVAssetTrack, yuvFormat: OSType?) throws -> OpenedReader {
+        func open(withYUV: Bool) -> OpenedReader? {
+            guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            ])
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output)
+            var yuvOutput: AVAssetReaderTrackOutput?
+            if withYUV, let yuvFormat {
+                let o = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                    kCVPixelBufferPixelFormatTypeKey as String: yuvFormat,
+                ])
+                if reader.canAdd(o) { reader.add(o); yuvOutput = o }
+            }
+            guard reader.startReading() else { return nil }
+            return OpenedReader(reader: reader, output: output, yuvOutput: yuvOutput)
+        }
+        if yuvFormat != nil, let r = open(withYUV: true) { return r }
+        guard let r = open(withYUV: false) else { throw ImportError.cannotOpen }
+        return r
+    }
+
+    /// トラックの形式の拡張情報（色空間の情報など．読めなければ nil）と，空の編集の区間（動画の時刻）
+    private struct TrackInfo: @unchecked Sendable {
+        var formatExtensions: [String: Any]?
+        var emptyRanges: [CMTimeRange] = []
+    }
+
+    /// トラックの情報を読む期限（秒）。期限までに読めなければ情報なし（色空間の情報が無い・空の編集なし）として続ける
+    static let trackInfoTimeout: TimeInterval = 10
+
+    private static func trackInfo(of track: AVAssetTrack) -> TrackInfo {
+        let box = TrackInfoBox()
         let loaded = DispatchSemaphore(value: 0)
+        // 同期の formatDescriptions / segments は使わない（非推奨）。読み込みが終わらなくても期限で諦める
         Task.detached {
-            let fd = try? await track.load(.formatDescriptions).first
-            box.set(fd.flatMap { CMFormatDescriptionGetExtensions($0) as? [String: Any] })
+            if let loaded = try? await track.load(.formatDescriptions, .segments) {
+                let (fds, segments) = loaded
+                box.set(TrackInfo(
+                    formatExtensions: fds.first.flatMap { CMFormatDescriptionGetExtensions($0) as? [String: Any] },
+                    emptyRanges: segments.filter(\.isEmpty).map(\.timeMapping.target)))
+            }
             loaded.signal()
         }
-        loaded.wait()
+        _ = loaded.wait(timeout: .now() + trackInfoTimeout)
         return box.get()
     }
 
-    private final class ExtensionsBox: @unchecked Sendable {
+    private final class TrackInfoBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var value: [String: Any]?
-        func set(_ v: [String: Any]?) { lock.lock(); value = v; lock.unlock() }
-        func get() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return value }
+        private var value = TrackInfo()
+        func set(_ v: TrackInfo) { lock.lock(); value = v; lock.unlock() }
+        func get() -> TrackInfo { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
+    /// 空の編集の区間に AVAssetReader が返すフレーム（全画素 0）か。そのフレームは区間の始めの時刻に来る。
+    /// 区間の終わりの直前に来る本来のフレーム（編集の長さの丸めで 0.01 ms ほど早い．off0.02 の動画）は残すため，
+    /// 区間の終わりから半フレーム（区間が短ければその半分）までは空の区間とみなさない
+    static func isEmptyEditFrame(_ pts: CMTime, emptyRanges: [CMTimeRange], frameDuration: Double) -> Bool {
+        let t = pts.seconds
+        return emptyRanges.contains { r in
+            let start = r.start.seconds, end = r.end.seconds
+            guard start.isFinite, end.isFinite, end > start else { return false }
+            return t >= start && t < end - min(frameDuration / 2, (end - start) / 2)
+        }
+    }
+
+    /// 2 つ目の出力（YCbCr）のフレームを 1 つ目の出力（BGRA）のフレームの時刻に合わせる。
+    /// 時刻が前のフレームは捨てて読み進め，後のフレームは次の BGRA のフレームのために残す
+    struct PresentationAligner<Item> {
+        private var held: (pts: CMTime, item: Item)?
+        /// 同じ時刻のフレームが無かった（BGRA から作った）フレームの数
+        private(set) var unmatched = 0
+
+        /// pts のフレームに合う 2 つ目の出力のフレーム。next は 2 つ目の出力の次のフレーム（終わりなら nil）
+        mutating func take(_ pts: CMTime, next: () -> (CMTime, Item)?) -> Item? {
+            while true {
+                let h: (pts: CMTime, item: Item)
+                if let held { h = held } else {
+                    guard let n = next() else { unmatched += 1; return nil }
+                    h = (n.0, n.1)
+                }
+                held = nil
+                if h.pts == pts { return h.item }
+                if h.pts > pts { held = h; unmatched += 1; return nil }
+            }
+        }
     }
 
     /// 送ったフレームの処理が終わるのを待つ。短い刻みで待ち，サイドカーが終了したら失敗にする
