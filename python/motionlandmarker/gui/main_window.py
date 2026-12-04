@@ -349,12 +349,18 @@ class MainWindow(QMainWindow):
         self.chart_timer.timeout.connect(self._tick_charts)
         self.chart_timer.start(int(1000 / CHART_HZ))
 
-    def _int_setting(self, key: str, default: int) -> int:
-        """設定の整数値．数値として読めなければ既定値."""
+    def _int_setting(self, key: str, default: int, lo: int | None = None, hi: int | None = None) -> int:
+        """設定の整数値．数値として読めなければ既定値．lo / hi があればその範囲に丸める
+        （手で書き換えた極端な値で QSplitter.setSizes などが OverflowError を出さないように）."""
         try:
-            return int(self.settings.value(key, default))
-        except (TypeError, ValueError):
+            v = int(self.settings.value(key, default))
+        except (TypeError, ValueError, OverflowError):
             return default
+        if lo is not None:
+            v = max(lo, v)
+        if hi is not None:
+            v = min(hi, v)
+        return v
 
     def _str_setting(self, key: str, default: str) -> str:
         """設定の文字列の値．文字列でなければ（リストなど）既定値."""
@@ -546,7 +552,7 @@ class MainWindow(QMainWindow):
         self.hsplit = QSplitter(Qt.Orientation.Horizontal)
         self.hsplit.addWidget(column_scroll); self.hsplit.addWidget(graph_scroll)
         self.hsplit.setStretchFactor(1, 1)
-        self.hsplit.setSizes([self._int_setting("columnWidth", 270), 900])
+        self.hsplit.setSizes([self._int_setting("columnWidth", 270, 0, 10000), 900])
         self.hsplit.splitterMoved.connect(lambda *_: self.settings.setValue("columnWidth", self.hsplit.sizes()[0]))
         gl.addWidget(self.hsplit, 1)
 
@@ -557,7 +563,7 @@ class MainWindow(QMainWindow):
         self.vsplit = QSplitter(Qt.Orientation.Vertical)
         self.vsplit.addWidget(self.video); self.vsplit.addWidget(lower)
         self.vsplit.setStretchFactor(1, 1)
-        self.vsplit.setSizes([self._int_setting("videoHeight", 360), 600])
+        self.vsplit.setSizes([self._int_setting("videoHeight", 360, 0, 10000), 600])
         self.vsplit.splitterMoved.connect(lambda *_: self.settings.setValue("videoHeight", self.vsplit.sizes()[0]))
         root.addWidget(self.vsplit, 1)
         self.setCentralWidget(central)
@@ -936,7 +942,8 @@ class MainWindow(QMainWindow):
         self.saving_recording = False
         if r is not None:
             self.last_overlay = r.overlay_url
-            self.msg_label.setText(f"{r.frame_count} フレームを保存: {self.output_root}")
+            note = f"（一部の書き出しを閉じられませんでした: {error}）" if error else ""
+            self.msg_label.setText(f"{r.frame_count} フレームを保存: {self.output_root}{note}")
         elif error:
             self.msg_label.setText(f"録画の保存に失敗: {error}")
         elif self.recording_failure is not None:

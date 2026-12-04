@@ -139,6 +139,7 @@ class Recorder:
         self.size = size
         self.multi_person = multi_person
         self.frame_count = 0
+        self.finish_error: str | None = None      # finish で閉じられなかった書き出しがあればその理由
         self.skipped_video_frames = 0
         root = Path(output_root)
         self.csv_dir = root / "csv" / stem
@@ -258,24 +259,36 @@ class Recorder:
         self.frame_count += 1
 
     def finish(self):
+        """書き出しをすべて閉じる．1 つが失敗しても（ディスクが一杯など）残りは必ず閉じ，最初の失敗を
+        finish_error に残す（例外にはしない．それまでのフレームは保存されているので，呼び出し側が録画として扱える）."""
+        errors: list[Exception] = []
+
+        def attempt(fn, *args):
+            try:
+                fn(*args)
+            except Exception as e:
+                errors.append(e)
+
         for w, _ in self._writers:
-            w.release()
+            attempt(w.release)
         for f, _ in self._files:
-            f.close()
+            attempt(f.close)
         for j in self._json:
             if j is not self._json_depth:
-                j.close()
+                attempt(j.close)
         if self._json_depth is not None and self.depth_on:
-            self._json_depth.close()
+            attempt(self._json_depth.close)
         else:
             # 深度推定を使わなかった（または複数人モード）．同じ名前で深度なしに処理し直したとき，古い距離を再生しないように
             if self._json_depth is not None:
-                self._json_depth.abandon()
-            (self.json_dir / f"{self.stem}_depth.json").unlink(missing_ok=True)
+                attempt(self._json_depth.abandon)
+            attempt((self.json_dir / f"{self.stem}_depth.json").unlink, True)
         if not self.multi_person:
             # 同じ名前を複数人で処理した後に 1 人で処理し直したとき，古い人物ごとの枠と指標を再生しないように
             # （再生側は people.json の有無で複数人の録画とみなす）
-            (self.json_dir / f"{self.stem}_people.json").unlink(missing_ok=True)
+            attempt((self.json_dir / f"{self.stem}_people.json").unlink, True)
+        if errors:
+            self.finish_error = f"{type(errors[0]).__name__}: {errors[0]}"
 
     @property
     def output_paths(self) -> list[Path]:

@@ -338,3 +338,11 @@ def test_recording_start_error_not_overwritten_by_stop(window):
     w._on_recording_stopped(None, "")
     assert "録画を開始できません" in w.msg_label.text() and "開けません" in w.msg_label.text()
     assert not w.saving_recording
+
+
+
+@pytest.mark.parametrize("key", ["videoHeight", "columnWidth"])
+def test_huge_size_setting_does_not_crash(make_window, key):
+    """手で書き換えた極端な値（2^31 以上）でも起動できる（範囲に丸める）."""
+    w = make_window({key: "99999999999"})
+    assert w.isVisible()

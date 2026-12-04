@@ -387,3 +387,25 @@ def test_metrics_csv_last_line_cut_in_number(tmp_path):
     path.write_text("\n".join(lines[:2] + [_replace_value(lines[2])] + lines[3:]) + "\n", encoding="utf-8")
     with pytest.raises(ValueError):
         Timeline.load_for_video(r.overlay_url)
+
+
+def test_finish_closes_everything_even_if_one_close_fails(tmp_path, monkeypatch):
+    """書き出しを閉じる途中で 1 つが失敗しても（ディスクが一杯など），残りは閉じて JSON が読める．理由は finish_error に残る."""
+    frames = _single_frames(4)
+    r = Recorder(tmp_path, "s", SIZE, 30.0, multi_person=False)
+    bg = np.full((SIZE[1], SIZE[0], 3), 40, np.uint8)
+    for i, fr in enumerate(frames):
+        r.append(fr, bg, M.compute(fr, frames[i - 1] if i else None))
+    first_file = r._files[0][0]
+    real_close = first_file.close
+
+    def failing_close():
+        real_close()
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(first_file, "close", failing_close)
+    r.finish()      # 例外にしない
+    assert r.finish_error and "No space left" in r.finish_error
+    for kind in ("pose", "face", "hand"):
+        rows = json.loads((tmp_path / "json" / "s" / f"s_{kind}.json").read_text())
+        assert len(rows) == len(frames)

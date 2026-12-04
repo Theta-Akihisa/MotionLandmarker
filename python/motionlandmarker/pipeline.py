@@ -225,14 +225,16 @@ class Pipeline:
                     # （stop_recording はこのロックを取るので使わない）
                     r, self.recorder = self.recorder, None
                     recording_error = f"{type(e).__name__}: {e}"
-                    try:
-                        if r.frame_count:
-                            r.finish()
-                            recording_stopped = r
-                        else:
+                    if r.frame_count:
+                        r.finish()          # 閉じるのに失敗しても例外にはせず finish_error に残す
+                        recording_stopped = r
+                        if r.finish_error:
+                            recording_error += f"（閉じるのにも失敗: {r.finish_error}）"
+                    else:
+                        try:
                             r.discard()     # 1 フレームも書けなかった（始められなかったのと同じ）
-                    except Exception as e2:
-                        recording_error += f"（閉じるのにも失敗: {type(e2).__name__}: {e2}）"
+                        except Exception as e2:
+                            recording_error += f"（後片付けにも失敗: {type(e2).__name__}: {e2}）"
             recorded = self.recorder.frame_count if self.recorder else 0
             accel, depth_status = self.detector.accel, self.depth_status
         return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay,

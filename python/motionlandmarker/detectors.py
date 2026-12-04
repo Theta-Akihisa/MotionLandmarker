@@ -99,9 +99,10 @@ def redownload_model(name: str) -> bool:
     path = models_dir() / name
     if name not in MODELS or name in _redownloaded or path.parent == Path(__file__).resolve().parent.parent / "models":
         return False
-    _redownloaded.add(name)
     print(f"{name} を読み込めないため取り直します", file=sys.stderr, flush=True)
     _download(name, path)
+    # 取り直せたときだけ覚える（ダウンロードに失敗したら，次の再試行でまた取り直す）
+    _redownloaded.add(name)
     return True
 
 

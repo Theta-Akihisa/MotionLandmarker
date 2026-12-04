@@ -61,6 +61,8 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
         cap.release()
         pipeline.reset_tracking()
     r = pipeline.stop_recording()
+    if r is not None and r.finish_error:
+        raise RuntimeError(f"書き出しを閉じられませんでした（{r.frame_count} フレームまで保存）: {r.finish_error}")
     if r is None or r.frame_count == 0:
         if r is not None:
             r.discard()

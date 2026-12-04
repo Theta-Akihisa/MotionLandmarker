@@ -72,6 +72,8 @@ class Timeline:
                 if bad is not None:
                     raise bad       # 読めない行が最後の行でなかった（途中が壊れている）
                 if len(row) != len(header):
+                    # 列数の合わない行も，最後の行（落ちた録画の書きかけ）だけは捨て，途中にあれば失敗にする
+                    bad = ValueError(f"metrics CSV の列数が合いません（{len(row)} / {len(header)}）")
                     continue
                 try:
                     t = int(row[1])
@@ -202,7 +204,9 @@ def iter_json_array(path: Path, chunk_size: int = 1 << 20):
                 rest = end
                 while rest < len(buf) and buf[rest] in " \t\r\n":
                     rest += 1
-                if (rest >= len(buf) or buf[rest] not in ",]") and fill():
+                # 区切りがまだ読めていない（バッファの端）ときだけ読み足す．区切りの位置に別の文字がある
+                # （ごみ・カンマ抜け）なら読み足しても直らないので，ファイルの終わりまで読み続けない
+                if rest >= len(buf) - _TOKEN_MARGIN and (rest >= len(buf) or buf[rest] not in ",]") and fill():
                     continue
                 if rest >= len(buf) or buf[rest] not in ",]":
                     # 要素の後ろに区切りが無いままファイルが終わっている（落ちた録画）．最後の要素は数値の途中で

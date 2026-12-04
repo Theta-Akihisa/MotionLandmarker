@@ -112,7 +112,9 @@ class Worker(QObject):
     def stop_recording(self):
         """録画を止めて書き出しを閉じる（動画の書き出しを閉じるのに時間がかかるので GUI のスレッドでは行わない）."""
         try:
-            self.recording_stopped.emit(self.pipeline.stop_recording(), "")
+            r = self.pipeline.stop_recording()
+            # 一部の書き出しを閉じられなくても，それまでのフレームは保存されているので録画として知らせる
+            self.recording_stopped.emit(r, (r.finish_error or "") if r is not None else "")
         except Exception as e:
             self.recording_stopped.emit(None, f"{type(e).__name__}: {e}")
 
