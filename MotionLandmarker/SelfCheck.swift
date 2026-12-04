@@ -370,6 +370,54 @@ nonisolated enum SelfCheck {
               && emptyEdit(0, 0.02) && !emptyEdit(0.019987, 0.02) && emptyEdit(0, 0.004)
               && !VideoImporter.isEmptyEditFrame(.zero, emptyRanges: [], frameDuration: 1.0 / 30),
               "動画の読み出し：先頭の空の編集の区間に返る全画素 0 のフレームを捨てる（区間の終わりの直前の本来のフレームは残す）")
+        // 回転のメタデータ（preferredTransform の a, b）→ 表示の向きにする回転（cv2.VideoCapture と同じ向き．
+        // ffmpeg の -display_rotation 90 / -90 / 180 / -display_hflip / 90 と hflip で作った動画の preferredTransform と cv2 の結果）
+        check(VideoRotation(transformA: 1, b: 0) == .none && VideoRotation(transformA: 0, b: -1) == .clockwise270
+              && VideoRotation(transformA: 0, b: 1) == .clockwise90 && VideoRotation(transformA: -1, b: 0) == .clockwise180
+              && VideoRotation(transformA: -1, b: 0) == .clockwise180 /* hflip だけ：cv2 も 180° */
+              && VideoRotation(transformA: 0, b: -1) == .clockwise270 /* 90 と hflip：cv2 は鏡映なしの 270° */
+              && VideoRotation(transformA: 0, b: 0) == .none && VideoRotation(transformA: .nan, b: 1) == .none
+              && VideoRotation(transformA: 0.0001, b: 0.9999) == .clockwise90,
+              "動画の読み出し：回転のメタデータから cv2 と同じ 90° 単位の回転を決める")
+        // 3×2 の画像を回し，各画素が sourcePoint の元の画素になっているか（vImage の回転の向き）。
+        // 推論用の画像は，回してから縮小したもの（元の画像を先に回して渡したものと同じ）
+        let rw = 3, rh = 2
+        var rsrc = [UInt8](repeating: 0, count: rw * rh * 4)
+        for i in 0..<(rw * rh) { rsrc[i * 4] = UInt8(10 * i); rsrc[i * 4 + 1] = UInt8(100 + i); rsrc[i * 4 + 2] = UInt8(200 - i) }
+        var rotationOK = true
+        for rot in [VideoRotation.none, .clockwise90, .clockwise180, .clockwise270] {
+            let size = rot.rotatedSize(width: rw, height: rh)
+            let out: [UInt8]? = rsrc.withUnsafeMutableBufferPointer { sp in
+                guard let r = rot.rotate(bgra: sp.baseAddress!, width: rw, height: rh, rowBytes: rw * 4) else { return nil }
+                defer { r.pixels.deallocate() }
+                guard r.width == size.width, r.height == size.height else { return nil }
+                return Array(UnsafeBufferPointer(start: r.pixels, count: r.rowBytes * r.height))
+            }
+            guard let out else { rotationOK = false; continue }
+            for y in 0..<size.height {
+                for x in 0..<size.width {
+                    let p = rot.sourcePoint(x: x, y: y, width: rw, height: rh)
+                    if out[(y * size.width + x) * 4] != rsrc[(p.y * rw + p.x) * 4] { rotationOK = false }
+                }
+            }
+            // 推論用の画像：回して渡す（rotation）と，先に回した画像を渡すのが同じ
+            let viaRotation = InferenceImage.payload(width: rw, height: rh, outWidth: size.width, rotation: rot) { y, b, g, r in
+                for x in 0..<rw { let i = (y * rw + x) * 4; b[x] = Float(rsrc[i]); g[x] = Float(rsrc[i + 1]); r[x] = Float(rsrc[i + 2]) }
+            }
+            var pre = [UInt8](repeating: 0, count: size.width * size.height * 4)
+            for y in 0..<size.height {
+                for x in 0..<size.width {
+                    let p = rot.sourcePoint(x: x, y: y, width: rw, height: rh)
+                    for c in 0..<4 { pre[(y * size.width + x) * 4 + c] = rsrc[(p.y * rw + p.x) * 4 + c] }
+                }
+            }
+            let direct = pre.withUnsafeBufferPointer {
+                InferenceImage.payload(bgra: $0.baseAddress!, width: size.width, height: size.height,
+                                       rowBytes: size.width * 4, outWidth: size.width)
+            }
+            if viaRotation == nil || viaRotation?.data != direct?.data || viaRotation?.width != size.width { rotationOK = false }
+        }
+        check(rotationOK, "推論用の画像・書き出す画像：回転の向き（vImage）と，元の大きさで回してから縮小すること")
         let taps = InferenceImage.areaTaps(source: 1542, destination: 640)
         check(taps.count == 640 && taps.allSatisfy { abs($0.reduce(0) { $0 + $1.weight } - 1) < 1e-5 }
               && taps.first?.first?.index == 0 && taps.last?.last?.index == 1541,
@@ -1097,7 +1145,8 @@ nonisolated enum SelfCheck {
                                           progress: { done, total in if done % 50 == 0 { print("\(done)/\(total)") } },
                                           isCancelled: { false })
             print("imported stem=\(r.stem) frames=\(r.frames) skipped=\(r.skippedVideoFrames) overlay=\(r.overlayURL.path)"
-                  + (r.depthNote.map { " depth_note=\($0)" } ?? "") + " bgra_fallback=\(r.bgraFallbackFrames)")
+                  + (r.depthNote.map { " depth_note=\($0)" } ?? "") + " bgra_fallback=\(r.bgraFallbackFrames)"
+                  + (r.trackInfoNote.map { " track_note=\($0)" } ?? ""))
         } catch {
             print("import failed: \(error.localizedDescription)")
             // サイドカーが終了していれば，その標準エラーの末尾（onExit）を出してから終わる

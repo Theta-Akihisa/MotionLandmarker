@@ -134,8 +134,10 @@ nonisolated enum InferenceImage {
     static let swscaleFull = SwscaleTable(fullRange: true)
 
     /// 動画ファイルのフレーム（y420 / f420）→ BT.601 で RGB にした推論用の画像。OpenCV（swscale）と同じく，
-    /// 色差は最近傍で拡大し（2 画素・2 行で同じ値），元の大きさの 8 bit の RGB にしてから縮小する
-    static func payload(yuv pb: CVPixelBuffer, width: Int) -> InferencePayload? {
+    /// 色差は最近傍で拡大し（2 画素・2 行で同じ値），元の大きさの 8 bit の RGB にしてから縮小する。
+    /// rotation は表示の向きにする回転（回転のメタデータ．cv2.VideoCapture と同じく元の大きさで回してから縮小する）。
+    /// width は回した後の画像の幅に対して決めること
+    static func payload(yuv pb: CVPixelBuffer, width: Int, rotation: VideoRotation = .none) -> InferencePayload? {
         let full: Bool
         switch CVPixelBufferGetPixelFormatType(pb) {
         case kCVPixelFormatType_420YpCbCr8Planar: full = false
@@ -151,13 +153,15 @@ nonisolated enum InferenceImage {
         return payload(luma: yBase.assumingMemoryBound(to: UInt8.self), lumaRowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
                        cb: cbBase.assumingMemoryBound(to: UInt8.self), cr: crBase.assumingMemoryBound(to: UInt8.self),
                        chromaRowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                       width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), fullRange: full, outWidth: width)
+                       width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), fullRange: full, outWidth: width,
+                       rotation: rotation)
     }
 
     /// 4:2:0 の YCbCr（Y・Cb・Cr の 3 面．Cb と Cr の面は 1 行のバイト数が同じ）→ BT.601 で RGB にした推論用の画像
     static func payload(luma: UnsafePointer<UInt8>, lumaRowBytes: Int, cb cbPlane: UnsafePointer<UInt8>,
                         cr crPlane: UnsafePointer<UInt8>, chromaRowBytes: Int,
-                        width w: Int, height h: Int, fullRange: Bool, outWidth: Int) -> InferencePayload? {
+                        width w: Int, height h: Int, fullRange: Bool, outWidth: Int,
+                        rotation: VideoRotation = .none) -> InferencePayload? {
         let table = fullRange ? swscaleFull : swscaleLimited
         let cw = (w + 1) / 2
         let yRow = UnsafeMutablePointer<Float>.allocate(capacity: w)
@@ -181,7 +185,7 @@ nonisolated enum InferenceImage {
         let missing = missingOddEdges(luma: luma, lumaRowBytes: lumaRowBytes, cb: cbPlane, cr: crPlane,
                                       chromaRowBytes: chromaRowBytes, width: w, height: h)
         var chromaRow = -1
-        return payload(width: w, height: h, outWidth: outWidth) { y, b, g, r in
+        return payload(width: w, height: h, outWidth: outWidth, rotation: rotation) { y, b, g, r in
             if y / 2 != chromaRow {
                 chromaRow = y / 2
                 let row = missing.chromaRow && chromaRow == ch - 1 ? chromaRow - 1 : chromaRow
@@ -241,11 +245,29 @@ nonisolated enum InferenceImage {
     }
 
     /// 元の画像（readRow が y 行目の B, G, R を 0〜255 の float で書く）を幅 outWidth に面積で平均して縮小し，
-    /// 24 bit の BMP にする
-    static func payload(width w: Int, height h: Int, outWidth dw: Int,
+    /// 24 bit の BMP にする。rotation があれば元の大きさの 8 bit の画像にして回してから縮小する（outWidth は回した後の幅に対して）
+    static func payload(width w: Int, height h: Int, outWidth dw: Int, rotation: VideoRotation = .none,
                         readRow: (_ y: Int, _ b: UnsafeMutablePointer<Float>, _ g: UnsafeMutablePointer<Float>,
                                   _ r: UnsafeMutablePointer<Float>) -> Void) -> InferencePayload? {
         guard w > 0, h > 0, dw > 0 else { return nil }
+        if rotation != .none {
+            // 元の大きさの BGRA（8 bit．readRow の値は 0〜255 の整数なので値は変わらない）にして回し，回した画像を縮小する
+            let rowBytes = w * 4
+            let src = UnsafeMutablePointer<UInt8>.allocate(capacity: rowBytes * h)
+            let b = UnsafeMutablePointer<Float>.allocate(capacity: 3 * w)
+            defer { src.deallocate(); b.deallocate() }
+            var hi: Float = 255, lo: Float = 0
+            for y in 0..<h {
+                readRow(y, b, b + w, b + 2 * w)
+                vDSP_vclip(b, 1, &lo, &hi, b, 1, vDSP_Length(3 * w))
+                let row = src + y * rowBytes
+                for c in 0..<3 { vDSP_vfixu8(b + c * w, 1, row + c, 4, vDSP_Length(w)) }
+            }
+            guard let rotated = rotation.rotate(bgra: src, width: w, height: h, rowBytes: rowBytes) else { return nil }
+            defer { rotated.pixels.deallocate() }
+            return payload(bgra: rotated.pixels, width: rotated.width, height: rotated.height, rowBytes: rotated.rowBytes,
+                           outWidth: dw)
+        }
         let dh = scaledHeight(width: w, height: h, to: dw)
         let stride = (dw * 3 + 3) & ~3
         guard stride * dh < Int(UInt32.max) - 54 else { return nil }   // BMP に書ける大きさ
@@ -310,5 +332,90 @@ nonisolated enum InferenceImage {
         put(1, 26, 2); put(24, 28, 2)                     // 面の数，1 画素のビット数
         put(UInt32(stride * height), 34, 4)               // 画素の大きさ
         put(2835, 38, 4); put(2835, 42, 4)                // 解像度（72 dpi）
+    }
+}
+
+/// 回転のメタデータ（トラックの preferredTransform）から決める，表示の向きにする 90° 単位の回転。
+/// Python 版（cv2.VideoCapture の CAP_PROP_ORIENTATION_AUTO）と同じ向きにする：cv2 は表示の行列の回転の角度だけを使い
+/// （90° 単位に丸める），鏡映は使わない。preferredTransform の (a, b) から角度を求めると，鏡映のある行列でも cv2 と同じ
+/// 回転になる（-display_hflip の動画は cv2 も 180° 回す．鏡映だけの動画は Python 版と同じく表示と違う向きになる）
+nonisolated enum VideoRotation: Int, Sendable, Equatable {
+    /// 時計回りの回転
+    case none = 0, clockwise90 = 90, clockwise180 = 180, clockwise270 = 270
+
+    /// preferredTransform の a, b（x 軸の行き先）から。90° 単位に丸める（a = b = 0 などの壊れた行列は回さない）
+    init(transformA a: Double, b: Double) {
+        guard a.isFinite, b.isFinite, a != 0 || b != 0 else { self = .none; return }
+        let degrees = atan2(b, a) * 180 / .pi        // 画像の座標（y は下向き）で時計回り
+        let quarter = (Int((degrees / 90).rounded()) % 4 + 4) % 4
+        self = [.none, .clockwise90, .clockwise180, .clockwise270][quarter]
+    }
+
+    /// 回した後の大きさ
+    func rotatedSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        self == .clockwise90 || self == .clockwise270 ? (height, width) : (width, height)
+    }
+
+    /// 回した後の画像の (x, y) に来る元の画像の画素の位置（SelfCheck 用．rotate と同じ向き）
+    func sourcePoint(x: Int, y: Int, width w: Int, height h: Int) -> (x: Int, y: Int) {
+        switch self {
+        case .none: return (x, y)
+        case .clockwise90: return (y, h - 1 - x)
+        case .clockwise180: return (w - 1 - x, h - 1 - y)
+        case .clockwise270: return (w - 1 - y, x)
+        }
+    }
+
+    /// 1 画素 4 バイトの画像を回す。戻り値の pixels は呼び出し側で deallocate する
+    func rotate(bgra src: UnsafeMutablePointer<UInt8>, width w: Int, height h: Int,
+                rowBytes: Int) -> (pixels: UnsafeMutablePointer<UInt8>, width: Int, height: Int, rowBytes: Int)? {
+        let size = rotatedSize(width: w, height: h)
+        let dstRowBytes = size.width * 4
+        let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: dstRowBytes * size.height)
+        var s = vImage_Buffer(data: src, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: rowBytes)
+        var d = vImage_Buffer(data: dst, height: vImagePixelCount(size.height), width: vImagePixelCount(size.width),
+                              rowBytes: dstRowBytes)
+        guard rotate(&s, &d) else { dst.deallocate(); return nil }
+        return (dst, size.width, size.height, dstRowBytes)
+    }
+
+    /// vImage の回転（BGRA の画素の並びは変えない）。d は回した後の大きさで用意しておく
+    func rotate(_ s: inout vImage_Buffer, _ d: inout vImage_Buffer) -> Bool {
+        let constant: Int
+        switch self {
+        case .none: constant = kRotate0DegreesClockwise
+        case .clockwise90: constant = kRotate90DegreesClockwise
+        case .clockwise180: constant = kRotate180DegreesClockwise
+        case .clockwise270: constant = kRotate270DegreesClockwise
+        }
+        var black: [UInt8] = [0, 0, 0, 0]
+        return vImageRotate90_ARGB8888(&s, &d, UInt8(constant), &black, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+    }
+
+    /// 動画ファイルのフレーム（32BGRA）を回した新しいピクセルバッファ（書き出す動画・表示用）。回さないなら pb をそのまま返す
+    func rotated(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        guard self != .none else { return pb }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let size = rotatedSize(width: w, height: h)
+        var out: CVPixelBuffer?
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferCreate(kCFAllocatorDefault, size.width, size.height, kCVPixelFormatType_32BGRA,
+                                  [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &out) == kCVReturnSuccess,
+              let out else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        CVPixelBufferLockBaseAddress(out, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(out, [])
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+        guard let sBase = CVPixelBufferGetBaseAddress(pb), let dBase = CVPixelBufferGetBaseAddress(out) else { return nil }
+        var s = vImage_Buffer(data: sBase, height: vImagePixelCount(h), width: vImagePixelCount(w),
+                              rowBytes: CVPixelBufferGetBytesPerRow(pb))
+        var d = vImage_Buffer(data: dBase, height: vImagePixelCount(size.height), width: vImagePixelCount(size.width),
+                              rowBytes: CVPixelBufferGetBytesPerRow(out))
+        guard rotate(&s, &d) else { return nil }
+        // 色空間などの添付情報を引き継ぐ（表示・書き出しの色を変えない）
+        CVBufferPropagateAttachments(pb, out)
+        return out
     }
 }

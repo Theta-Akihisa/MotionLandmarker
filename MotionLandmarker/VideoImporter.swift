@@ -19,6 +19,8 @@ nonisolated enum VideoImporter {
         var depthNote: String?
         /// 推論用の画像を YCbCr から作れなかったフレームの数（BGRA から作った．Python 版と色が少し違う）
         var bgraFallbackFrames = 0
+        /// トラックの情報（色空間・空の編集・回転）を読めなかったときの注記（読めなかった情報は無いものとして処理した）
+        var trackInfoNote: String?
     }
 
     enum ImportError: LocalizedError {
@@ -58,6 +60,9 @@ nonisolated enum VideoImporter {
         // AVFoundation が BT.709 として RGB にするが OpenCV は BT.601 とするので，同じトラックを YCbCr でも受け取り，
         // OpenCV（swscale）と同じ変換表で BT.601 の RGB にする。情報がある動画はその情報に従う（BGRA をそのまま使う）
         let info = trackInfo(of: track)
+        // 回転のメタデータ（iPhone の縦撮りなど）：AVAssetReader は回さずに返すので，Python 版（cv2.VideoCapture は自動で回す）
+        // と同じく表示の向きに回してから推論・書き出しに使う（録画の大きさは回した後の最初のフレームから決まる）
+        let rotation = VideoRotation(transformA: Double(info.transform.a), b: Double(info.transform.b))
         let yuvFormat = InferenceImage.usesBT601(formatExtensions: info.formatExtensions)
             ? InferenceImage.yuvPixelFormat(formatExtensions: info.formatExtensions) : nil
         // YCbCr の出力を足すと読み出せない動画は，YCbCr なしで開き直す（推論用の画像は BGRA から作る）
@@ -110,7 +115,7 @@ nonisolated enum VideoImporter {
             while let sb = first ?? output.copyNextSampleBuffer() {
                 first = nil
                 if isCancelled() { break }
-                guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
+                guard let sourcePB = CMSampleBufferGetImageBuffer(sb) else { continue }
                 let pts = CMSampleBufferGetPresentationTimeStamp(sb)
                 if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
                 let ms = Int((pts.seconds * 1000).rounded())
@@ -123,8 +128,10 @@ nonisolated enum VideoImporter {
                         return nil
                     }
                 }
+                // 書き出す動画・表示の画像を表示の向きに回す（回さない動画はそのまま）
+                guard let pb = rotation.rotated(sourcePB) else { continue }
                 let width = LandmarkPipeline.fileInferenceWidth(sourceWidth: CVPixelBufferGetWidth(pb))
-                let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width) }
+                let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width, rotation: rotation) }
                 if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
                 guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
                 // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
@@ -165,7 +172,7 @@ nonisolated enum VideoImporter {
         guard let recorder else { throw ImportError.noFrames }
         return Result(stem: stem, frames: recorder.frameCount, overlayURL: recorder.overlayURL,
                       skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote,
-                      bgraFallbackFrames: bgraFallbackFrames)
+                      bgraFallbackFrames: bgraFallbackFrames, trackInfoNote: info.note)
     }
 
     private struct OpenedReader {
@@ -200,37 +207,69 @@ nonisolated enum VideoImporter {
         return r
     }
 
-    /// トラックの形式の拡張情報（色空間の情報など．読めなければ nil）と，空の編集の区間（動画の時刻）
+    /// トラックの形式の拡張情報（色空間の情報など．読めなければ nil），空の編集の区間（動画の時刻），回転のメタデータ
     private struct TrackInfo: @unchecked Sendable {
         var formatExtensions: [String: Any]?
         var emptyRanges: [CMTimeRange] = []
+        var transform: CGAffineTransform = .identity
+        /// 読めなかった情報（期限切れ・失敗）の注記（全部読めたら nil）
+        var note: String?
     }
 
-    /// トラックの情報を読む期限（秒）。期限までに読めなければ情報なし（色空間の情報が無い・空の編集なし）として続ける
+    /// トラックの情報を読む期限（秒）。期限までに読めなかった情報は無いもの（色空間の情報が無い・空の編集なし・回転なし）
+    /// として続け，結果に注記を残す
     static let trackInfoTimeout: TimeInterval = 10
 
+    /// トラックの情報を 1 つずつ別に読む（1 つが読めなくても他は使う）
     private static func trackInfo(of track: AVAssetTrack) -> TrackInfo {
         let box = TrackInfoBox()
-        let loaded = DispatchSemaphore(value: 0)
-        // 同期の formatDescriptions / segments は使わない（非推奨）。読み込みが終わらなくても期限で諦める
-        Task.detached {
-            if let loaded = try? await track.load(.formatDescriptions, .segments) {
-                let (fds, segments) = loaded
-                box.set(TrackInfo(
-                    formatExtensions: fds.first.flatMap { CMFormatDescriptionGetExtensions($0) as? [String: Any] },
-                    emptyRanges: segments.filter(\.isEmpty).map(\.timeMapping.target)))
+        let group = DispatchGroup()
+        // 同期の formatDescriptions / segments / preferredTransform は使わない（非推奨）。読み込みが終わらなくても期限で諦める
+        func load(_ key: TrackInfoBox.Key, _ body: @escaping @Sendable () async throws -> Void) {
+            group.enter()
+            Task.detached {
+                do { try await body(); box.done(key, error: nil) } catch { box.done(key, error: error) }
+                group.leave()
             }
-            loaded.signal()
         }
-        _ = loaded.wait(timeout: .now() + trackInfoTimeout)
-        return box.get()
+        load(.format) {
+            let fds = try await track.load(.formatDescriptions)
+            box.update { $0.formatExtensions = fds.first.flatMap { CMFormatDescriptionGetExtensions($0) as? [String: Any] } }
+        }
+        load(.segments) {
+            let segments = try await track.load(.segments)
+            box.update { $0.emptyRanges = segments.filter(\.isEmpty).map(\.timeMapping.target) }
+        }
+        load(.transform) {
+            let t = try await track.load(.preferredTransform)
+            box.update { $0.transform = t }
+        }
+        _ = group.wait(timeout: .now() + trackInfoTimeout)
+        return box.result()
     }
 
     private final class TrackInfoBox: @unchecked Sendable {
+        enum Key: String, CaseIterable {
+            case format = "色空間", segments = "空の編集", transform = "回転"
+        }
         private let lock = NSLock()
         private var value = TrackInfo()
-        func set(_ v: TrackInfo) { lock.lock(); value = v; lock.unlock() }
-        func get() -> TrackInfo { lock.lock(); defer { lock.unlock() }; return value }
+        private var finished: [Key: Error?] = [:]
+        func update(_ body: (inout TrackInfo) -> Void) { lock.lock(); body(&value); lock.unlock() }
+        func done(_ key: Key, error: Error?) { lock.lock(); finished[key] = .some(error); lock.unlock() }
+        /// 読めた情報と，読めなかった情報の注記
+        func result() -> TrackInfo {
+            lock.lock(); defer { lock.unlock() }
+            var v = value
+            let problems: [String] = Key.allCases.compactMap { key in
+                guard let entry = finished[key] else { return "\(key.rawValue)（\(Int(VideoImporter.trackInfoTimeout)) 秒で読めません）" }
+                return entry.map { "\(key.rawValue)（\($0.localizedDescription)）" }
+            }
+            if !problems.isEmpty {
+                v.note = "動画のトラックの情報を読めなかったので無いものとして処理しました: " + problems.joined(separator: "，")
+            }
+            return v
+        }
     }
 
     /// 空の編集の区間に AVAssetReader が返すフレーム（全画素 0）か。そのフレームは区間の始めの時刻に来る。
