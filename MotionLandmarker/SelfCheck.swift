@@ -293,6 +293,33 @@ nonisolated enum SelfCheck {
         }
         check(fullRange?.2 == [[255, 255, 255, 0, 0, 0]], "推論用の画像：フル レンジは Y をそのまま使う")
 
+        // 幅・高さが奇数（3×3．色差は 2×2）：VideoToolbox が書かなかった（すべて 0 の）最後の列・行は隣の値を使う
+        func odd(_ l: [UInt8], _ cb: [UInt8], _ cr: [UInt8]) -> [[UInt8]]? {
+            l.withUnsafeBufferPointer { lp in cb.withUnsafeBufferPointer { bp in cr.withUnsafeBufferPointer { rp in
+                pixels(InferenceImage.payload(luma: lp.baseAddress!, lumaRowBytes: 3, cb: bp.baseAddress!, cr: rp.baseAddress!,
+                                              chromaRowBytes: 2, width: 3, height: 3, fullRange: false, outWidth: 3))?.2
+            } } }
+        }
+        func edges(_ l: [UInt8], _ cb: [UInt8], _ cr: [UInt8], width: Int, height: Int) -> InferenceImage.MissingEdges {
+            l.withUnsafeBufferPointer { lp in cb.withUnsafeBufferPointer { bp in cr.withUnsafeBufferPointer { rp in
+                InferenceImage.missingOddEdges(luma: lp.baseAddress!, lumaRowBytes: width, cb: bp.baseAddress!, cr: rp.baseAddress!,
+                                               chromaRowBytes: (width + 1) / 2, width: width, height: height)
+            } } }
+        }
+        let filledY: [UInt8] = [60, 120, 120, 90, 150, 150, 90, 150, 150]
+        let filledCb: [UInt8] = [100, 100, 100, 100], filledCr: [UInt8] = [200, 200, 200, 200]
+        let missingY: [UInt8] = [60, 120, 0, 90, 150, 0, 0, 0, 0]
+        let missingCb: [UInt8] = [100, 0, 0, 0], missingCr: [UInt8] = [200, 0, 0, 0]
+        let all = InferenceImage.MissingEdges(lumaColumn: true, lumaRow: true, chromaColumn: true, chromaRow: true)
+        check(edges(missingY, missingCb, missingCr, width: 3, height: 3) == all
+              && edges(filledY, missingCb, missingCr, width: 3, height: 3)
+                  == InferenceImage.MissingEdges(chromaColumn: true, chromaRow: true)
+              && edges([UInt8](repeating: 0, count: 4), [0], [0], width: 2, height: 2) == InferenceImage.MissingEdges(),
+              "推論用の画像：幅・高さが奇数のとき，すべて 0 の最後の列・行（Y と色差で別に）を書かれていないとみなす（偶数なら見ない）")
+        let fromFilled = odd(filledY, filledCb, filledCr)
+        check(fromFilled != nil && odd(missingY, missingCb, missingCr) == fromFilled,
+              "推論用の画像：幅・高さが奇数で最後の列・行が 0 の YCbCr（VideoToolbox の y420）は隣の値で埋めて RGB にする（緑にならない）")
+
         // 面積で平均する縮小（BGRA．B, G, R に別の値を入れてチャンネルの順も確かめる）
         func area(_ rows: [[UInt8]], to width: Int) -> [[UInt8]]? {
             let h = rows.count, w = rows[0].count

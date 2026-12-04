@@ -171,19 +171,29 @@ nonisolated enum InferenceImage {
                 vDSP_vtabi(src, 1, &one, &zero, tp.baseAddress!, vDSP_Length(tp.count), dst + 1, 2, cn)
             }
         }
+        let ch = (h + 1) / 2
+        let missing = missingOddEdges(luma: luma, lumaRowBytes: lumaRowBytes, cb: cbPlane, cr: crPlane,
+                                      chromaRowBytes: chromaRowBytes, width: w, height: h)
         var chromaRow = -1
         return payload(width: w, height: h, outWidth: outWidth) { y, b, g, r in
             if y / 2 != chromaRow {
                 chromaRow = y / 2
-                vDSP_vfltu8(cbPlane + chromaRow * chromaRowBytes, 1, cb, 1, cn)
-                vDSP_vfltu8(crPlane + chromaRow * chromaRowBytes, 1, cr, 1, cn)
+                let row = missing.chromaRow && chromaRow == ch - 1 ? chromaRow - 1 : chromaRow
+                vDSP_vfltu8(cbPlane + row * chromaRowBytes, 1, cb, 1, cn)
+                vDSP_vfltu8(crPlane + row * chromaRowBytes, 1, cr, 1, cn)
+                if missing.chromaColumn {
+                    cb[cw - 1] = cb[cw - 2]
+                    cr[cw - 1] = cr[cw - 2]
+                }
                 lookup(cb, table.b, offB)
                 lookup(cr, table.r, offR)
                 lookup(cb, table.gU, offG)
                 lookup(cr, table.gV, offGV)
                 vDSP_vadd(offG, 1, offGV, 1, offG, 1, vDSP_Length(2 * cw))
             }
-            vDSP_vfltu8(luma + y * lumaRowBytes, 1, yRow, 1, n)
+            let lumaRow = missing.lumaRow && y == h - 1 ? y - 1 : y
+            vDSP_vfltu8(luma + lumaRow * lumaRowBytes, 1, yRow, 1, n)
+            if missing.lumaColumn { yRow[w - 1] = yRow[w - 2] }
             table.luma.withUnsafeBufferPointer { lp in
                 for (off, out) in [(offB, b), (offG, g), (offR, r)] {
                     vDSP_vadd(yRow, 1, off, 1, out, 1, n)
@@ -191,6 +201,36 @@ nonisolated enum InferenceImage {
                 }
             }
         }
+    }
+
+    /// 幅・高さが奇数の動画で，VideoToolbox が y420 / f420 に書かなかった（0 のまま返した）最後の列・最後の行。
+    /// 色差の面の最後の列・行はいつも 0 で（MJPEG・ProRes・H.264 の 4:4:4 で確認．2 面の 420v は埋まっているが値が
+    /// FFmpeg と大きく違うことがある），Y の面の最後の列・行も 0 になることがある（ProRes・H.264 の 4:4:4．MJPEG は正しい値）。
+    /// そのままでは右端の列・下端の行が緑や黒になるので，面の最後の列・行がすべて 0 なら書かれていないとみなし，
+    /// 左隣の列・1 つ上の行の値を使う（実際の値が 0 の列でも隣の値はほぼ同じ）
+    struct MissingEdges: Equatable {
+        var lumaColumn = false, lumaRow = false, chromaColumn = false, chromaRow = false
+    }
+
+    static func missingOddEdges(luma: UnsafePointer<UInt8>, lumaRowBytes: Int, cb: UnsafePointer<UInt8>,
+                                cr: UnsafePointer<UInt8>, chromaRowBytes: Int, width w: Int, height h: Int) -> MissingEdges {
+        let cw = (w + 1) / 2, ch = (h + 1) / 2
+        func zeroColumn(_ planes: [UnsafePointer<UInt8>], rowBytes: Int, column: Int, rows: Int) -> Bool {
+            planes.allSatisfy { p in (0..<rows).allSatisfy { p[$0 * rowBytes + column] == 0 } }
+        }
+        func zeroRow(_ planes: [UnsafePointer<UInt8>], rowBytes: Int, row: Int, count: Int) -> Bool {
+            planes.allSatisfy { p in (0..<count).allSatisfy { p[row * rowBytes + $0] == 0 } }
+        }
+        var m = MissingEdges()
+        if w % 2 == 1, w >= 3 {
+            m.lumaColumn = zeroColumn([luma], rowBytes: lumaRowBytes, column: w - 1, rows: h)
+            m.chromaColumn = zeroColumn([cb, cr], rowBytes: chromaRowBytes, column: cw - 1, rows: ch)
+        }
+        if h % 2 == 1, h >= 3 {
+            m.lumaRow = zeroRow([luma], rowBytes: lumaRowBytes, row: h - 1, count: w)
+            m.chromaRow = zeroRow([cb, cr], rowBytes: chromaRowBytes, row: ch - 1, count: cw)
+        }
+        return m
     }
 
     /// 元の画像（readRow が y 行目の B, G, R を 0〜255 の float で書く）を幅 outWidth に面積で平均して縮小し，
