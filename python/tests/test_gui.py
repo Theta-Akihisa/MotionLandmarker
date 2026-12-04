@@ -377,3 +377,30 @@ def test_output_folder_locked_while_importing(window):
     w.importing = False
     w._refresh_buttons()
     assert w.btn_outdir.isEnabled()
+
+
+def test_ctrl_r_still_works_after_recording(window, qapp):
+    """Record / Stop でボタンの文字を変えても Ctrl+R（⌘R）が効き続ける（ボタンの setText はボタンのショートカットを消す）."""
+    from PySide6.QtGui import QKeySequence, QShortcut
+    w = window
+    shortcuts = [s for s in w.findChildren(QShortcut) if s.key() == QKeySequence("Ctrl+R")]
+    assert len(shortcuts) == 1
+    calls = []
+    w._toggle_recording = lambda: calls.append(1)   # 録画そのものは始めない（ショートカットの配線だけを見る）
+    w.btn_record.setText("⏹\nStop")
+    w.btn_record.setText("⏺\nRecord")
+    shortcuts[0].activated.emit()
+    assert calls == [1]
+
+
+def test_pause_updates_play_button(window, qapp):
+    """一時停止すると再生バーのボタンが ▶ に戻る（Space・ボタン・シークバーを押したとき）."""
+    w = window
+    w.playback.url = Path("dummy.mp4")
+    w.playback.cap = object()
+    w.playback.playing = True
+    w._on_playback_tick = lambda: w.btn_play.setText("⏸" if w.playback.playing else "▶")
+    w._pause_playback()
+    assert w.btn_play.text() == "▶"
+    w.playback.url = None
+    w.playback.cap = None

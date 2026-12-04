@@ -439,7 +439,8 @@ class MainWindow(QMainWindow):
         self.btn_reveal = self._big_button("🗂", "Reveal", self._reveal_output)
         self.btn_import = self._big_button("⬇", "動画を処理…", self._import_video)
         self.btn_outdir = self._big_button("⚙", "保存先…", self._choose_output_root)
-        self.btn_record.setShortcut(QKeySequence("Ctrl+R"))
+        # Ctrl+R（⌘R）は窓のショートカットにする（ボタンの setText はボタンのショートカットを消すため，一度録画すると効かなくなっていた）
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self.btn_record.isEnabled() and self._toggle_recording())
         self.left_controls = QWidget()
         lcl = QHBoxLayout(self.left_controls); lcl.setContentsMargins(0, 0, 0, 0); lcl.setSpacing(12)
         lcl.addLayout(person_box)
@@ -478,12 +479,12 @@ class MainWindow(QMainWindow):
         for b in (self.btn_back, self.btn_play, self.btn_fwd):
             f = b.font(); f.setPointSizeF(f.pointSizeF() * 1.8); b.setFont(f)
         self.btn_back.clicked.connect(lambda: self.playback.step(-1))
-        self.btn_play.clicked.connect(self.playback.toggle)
+        self.btn_play.clicked.connect(self._toggle_playback_pause)
         self.btn_fwd.clicked.connect(lambda: self.playback.step(1))
         self.time_label = QLabel("0:00.00\n0:00.00")
         self.seek_slider = QSlider(Qt.Orientation.Horizontal)
         self.seek_slider.sliderMoved.connect(lambda v: self.playback.seek(v))
-        self.seek_slider.sliderPressed.connect(self.playback.pause)
+        self.seek_slider.sliderPressed.connect(self._pause_playback)
         tl.addWidget(self.btn_back); tl.addWidget(self.btn_play); tl.addWidget(self.btn_fwd); tl.addWidget(self.time_label)
         tl.addWidget(self.seek_slider, 1)
         self.transport.setVisible(False)
@@ -902,9 +903,17 @@ class MainWindow(QMainWindow):
 
     def _space(self):
         if self.playback.url is not None:
-            self.playback.toggle()
+            self._toggle_playback_pause()
 
     # ---------------------------------------------------------------- recording
+    def _toggle_playback_pause(self):
+        self.playback.toggle()
+        self._on_playback_tick()     # 再生ボタンの表示（▶ / ⏸）を今の状態に合わせる
+
+    def _pause_playback(self):
+        self.playback.pause()
+        self._on_playback_tick()
+
     def _toggle_recording(self):
         if self.recording:
             # 書き出しを閉じるのはワーカーのスレッドで行う（処理中のフレームの後．終わったら _on_recording_stopped）
@@ -924,13 +933,13 @@ class MainWindow(QMainWindow):
             self.msg_label.setText("カメラの映像が届いてから録画を始めてください")
             return
         stem = "live_" + datetime.now().strftime("%Y%m%d_%H%M%S")
-        # 同じ秒に録画し直したとき前の録画を上書きしないように
-        n = 2
-        base = stem
-        while (self.output_root / "video_overlay" / f"{stem}_overlay.mp4").exists():
-            stem = f"{base}_{n}"
-            n += 1
         try:
+            # 同じ秒に録画し直したとき前の録画を上書きしないように（保存先を調べられなければ開始の失敗として知らせる）
+            n = 2
+            base = stem
+            while (self.output_root / "video_overlay" / f"{stem}_overlay.mp4").exists():
+                stem = f"{base}_{n}"
+                n += 1
             # mp4 は固定フレームレートでしか書けないため，実測の推論レートを使う（正確な時刻は CSV の timestamp_ms）
             fps = len(self.inference_times) / 2.0
             self.wt.worker.pipeline.fps_hint = max(5.0, min(60.0, fps)) if fps > 0 else 30.0
