@@ -52,6 +52,7 @@ import shutil
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 
 import cv2
@@ -107,6 +108,12 @@ def download(url: str, path: str) -> None:
         # 接続・読み込みが DOWNLOAD_TIMEOUT 秒止まったら失敗にする（urlretrieve には期限が無い）
         with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as r, open(tmp, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)
+            expected = r.headers.get("Content-Length")
+            size = f.tell()
+        # 途中で切れた（Content-Length より短い）ものは使わない（urlretrieve と同じ）
+        if expected is not None and expected.isdigit() and size < int(expected):
+            raise urllib.error.ContentTooShortError(
+                f"ダウンロードが途中で切れました（{size} / {expected} バイト）", None)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
