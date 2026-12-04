@@ -607,8 +607,14 @@ def detection_image(bgr: np.ndarray) -> np.ndarray:
     h, w = bgr.shape[:2]
     if w >= INFERENCE_WIDTH:
         return bgr
-    ih = max(1, int(round(h * INFERENCE_WIDTH / w)))
-    return cv2.resize(bgr, (INFERENCE_WIDTH, ih), interpolation=cv2.INTER_AREA)
+    return cv2.resize(bgr, detection_size(h, w), interpolation=cv2.INTER_AREA)
+
+
+def detection_size(h: int, w: int) -> tuple[int, int]:
+    """detection_image が返す画像の（幅, 高さ）．拡大する前に大きさを確かめるため（極端に縦長の画像を拡大しない）."""
+    if w >= INFERENCE_WIDTH:
+        return w, h
+    return INFERENCE_WIDTH, max(1, int(round(h * INFERENCE_WIDTH / w)))
 
 
 def create_holistic():
@@ -755,10 +761,11 @@ def serve(stdin, out, depth) -> int:
                 line = dumps({"t": ts, **empty_person()})
             else:
                 # 検出は幅 INFERENCE_WIDTH 以上の画像で，深度推定は受け取った画像（元の大きさ）で行う
-                det = detection_image(bgr)
-                if max(det.shape[:2]) >= MAX_DETECTION_SIDE:
+                # 大きさは拡大する前に確かめる（極端に縦長の画像を幅 INFERENCE_WIDTH に拡大すると巨大になる）
+                dw, dh = detection_size(*bgr.shape[:2])
+                if max(dw, dh) >= MAX_DETECTION_SIDE:
                     # MediaPipe が扱えない大きさ（落ちる）．検出器は作り直さず，空の結果を返す（失敗の数には数えない）
-                    reason = f"画像が大きすぎて検出できません（検出に使う画像 {det.shape[1]}×{det.shape[0]}）"
+                    reason = f"画像が大きすぎて検出できません（検出に使う画像 {dw}×{dh}）"
                     print(f"フレーム {ts}:", reason, file=sys.stderr, flush=True)
                     empty = {"t": ts, **empty_person(), "error": reason}
                     if mode == MODE_MULTI:
@@ -766,6 +773,7 @@ def serve(stdin, out, depth) -> int:
                     out.write(dumps(empty) + "\n")
                     out.flush()
                     continue
+                det = detection_image(bgr)
                 rgb = cv2.cvtColor(det, cv2.COLOR_BGR2RGB)
                 if last_shape is not None and rgb.shape[:2] != last_shape:
                     print(f"input size changed {last_shape} -> {rgb.shape[:2]}; recreating detector",

@@ -662,6 +662,10 @@ def selftest() -> int:
         _check_camera_changed(check)
     except Exception as e:
         check(False, f"カメラの切り替えのチェックを実行できない（{type(e).__name__}: {e}）")
+    try:
+        _check_tall_image(check)
+    except Exception as e:
+        check(False, f"縦長の画像のチェックを実行できない（{type(e).__name__}: {e}）")
     print("depth selftest:", "all passed" if failures == 0 else f"{failures} failed")
     return failures
 
@@ -714,6 +718,39 @@ def _check_camera_changed(check):
         check(depth.changed == 1 and made and made[-1].cleared == 1 and replies[-1] == {"mode": mode},
               f"カメラの切り替え（モード {mode}）：深度の焦点距離を推定し直し，検出器の距離と肩幅を捨てる"
               f"（焦点距離 {depth.changed} 回，geometry {made[-1].cleared if made else None} 回，応答 {replies[-1:]}）")
+
+
+
+def _check_tall_image(check):
+    """幅 640 未満で極端に縦長の画像（2×16000）は，幅 640 に拡大せずに空の結果と error を返すかを確かめる
+    （landmarker.serve．拡大すると 640×5,120,000 になり巨大なメモリを使う）."""
+    import io
+    import json
+    import struct
+    import landmarker as L
+
+    class FakeDetector:
+        def detect(self, *args):
+            raise AssertionError("検出しないはず")
+
+        def close(self):
+            pass
+
+    ok, png = cv2.imencode(".png", np.zeros((16000, 2, 3), np.uint8))
+    resized = []
+    saved = L.create_detector, L.cv2.resize
+    L.create_detector = lambda m: FakeDetector()
+    L.cv2.resize = lambda img, size, **kw: resized.append(size) or saved[1](img, size, **kw)
+    try:
+        out = io.StringIO()
+        L.serve(io.BytesIO(struct.pack(">IQ", len(png), 1) + png.tobytes()), out, None)
+    finally:
+        L.create_detector, L.cv2.resize = saved
+    replies = [json.loads(s) for s in out.getvalue().splitlines()]
+    check(ok and not resized and len(replies) == 2 and "error" in replies[-1] and replies[-1].get("t") == 1,
+          f"幅 640 未満の極端に縦長の画像は拡大せずに空の結果と error を返す（拡大 {resized}，応答 {replies[-1:]}）")
+    check(L.detection_size(16000, 2) == (640, 5120000) and L.detection_size(360, 320) == (640, 720)
+          and L.detection_size(10, 700) == (700, 10), "detection_size は detection_image の大きさ（幅 640 未満だけ拡大）")
 
 
 if __name__ == "__main__":
