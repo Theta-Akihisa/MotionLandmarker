@@ -238,8 +238,9 @@ nonisolated enum SelfCheck {
 
     /// 動画ファイルのフレームの推論用の画像（InferenceImage）：色空間の判定，BT.601 の変換，面積で平均する縮小，BMP。
     /// 期待値は Python 版の OpenCV（cv2.VideoCapture（FFmpeg 7.1 の swscale）・cv2.resize の INTER_AREA）で求めた値。
-    /// opencv-python 5.0.0.93（cv2 5.0.0，avcodec 61.19.101 / swscale 8.3.100）で測った（cv2 5.1.0（swscale 10.1.102）は
-    /// YCbCr → RGB の値が違う）
+    /// opencv-python 5.0.0.93（cv2 5.0.0，avcodec 61.19.101 / swscale 8.3.100）で測り，Python 版の
+    /// opencv-contrib-python-headless 4.14.0.94（cv2 4.14.0，同じ FFmpeg）でも同じ値になることを確かめた
+    /// （cv2 5.1.0（swscale 10.1.102）は YCbCr → RGB の値が違う）
     private static func checkInferenceImage(_ check: (Bool, String) -> Void) {
         let tagged: [String: Any] = [kCVImageBufferYCbCrMatrixKey as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String]
         check(InferenceImage.usesBT601(formatExtensions: nil) && InferenceImage.usesBT601(formatExtensions: [:])
