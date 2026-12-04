@@ -264,6 +264,9 @@ nonisolated enum SelfCheck {
               && LandmarkPipeline.frameDeadline(fromFile: false, heavy: true) == 60
               && LandmarkPipeline.frameDeadline(fromFile: true, heavy: true) == 60,
               "期限：重いフレームだけ 60 秒（カメラ 10 秒・動画 30 秒）")
+        // 期限切れで SIGKILL を送る相手：python のプロセスだけ（終わった後に番号が別のプロセスに使われていたら送らない）
+        check(!LandmarkerClient.isPythonProcess(getpid()) && !LandmarkerClient.isPythonProcess(0)
+              && !LandmarkerClient.isPythonProcess(-1), "終了：python でないプロセスには送らない")
         // 期限はスリープ中に進まない時計（systemUptime）の値で測る
         let deadline = UptimeDeadline(seconds: 35, now: 1000)
         check(deadline.end == 1035 && !deadline.isExpired(now: 1035) && deadline.isExpired(now: 1035.01),
@@ -595,10 +598,20 @@ nonisolated enum SelfCheck {
         try? fm.createDirectory(at: tmp.appendingPathComponent(".venv/bin"), withIntermediateDirectories: true)
         fm.createFile(atPath: tmp.appendingPathComponent(".venv/bin/python").path, contents: Data("#!/bin/sh\n".utf8),
                       attributes: [.posixPermissions: 0o755])
-        let mp = site.appendingPathComponent("mediapipe")
-        try? fm.createDirectory(at: mp, withIntermediateDirectories: true)
-        fm.createFile(atPath: mp.appendingPathComponent("__init__.py").path, contents: Data())
-        check(!before && SidecarBootstrap.hasUsableEnvironment(project: tmp), "同期：前回の環境（.venv に MediaPipe）があるかの判定")
+        func addPackage(_ name: String) {
+            let dir = site.appendingPathComponent(name)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            fm.createFile(atPath: dir.appendingPathComponent("__init__.py").path, contents: Data())
+        }
+        addPackage("mediapipe")
+        let onlyMediaPipe = SidecarBootstrap.hasUsableEnvironment(project: tmp)
+        addPackage("numpy")
+        addPackage("cv2")
+        addPackage("ultralytics")
+        let noNativeCV2 = SidecarBootstrap.hasUsableEnvironment(project: tmp)
+        fm.createFile(atPath: site.appendingPathComponent("cv2/cv2.abi3.so").path, contents: Data())
+        check(!before && !onlyMediaPipe && !noNativeCV2 && SidecarBootstrap.hasUsableEnvironment(project: tmp),
+              "同期：前回の環境（.venv に MediaPipe・NumPy・OpenCV（本体の .so）・ultralytics）があるかの判定")
         // 終わらない uv sync は期限で止めて失敗にする
         let fakeUV = tmp.appendingPathComponent("uv")
         fm.createFile(atPath: fakeUV.path, contents: Data("#!/bin/sh\necho syncing\nexec sleep 30\n".utf8),

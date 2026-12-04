@@ -19,6 +19,10 @@ final class AppState {
     }
 
     var sidecarState: SidecarState = .idle
+    /// 推論プロセスを起動してから準備ができない（.preparing）まま preparingRestartDelay 秒が過ぎた
+    /// （モデルのダウンロードが止まっているなど）。画面に「再起動」を出す
+    var sidecarSlow = false
+    static let preparingRestartDelay: Double = 120
     var drawOptions = DrawOptions() {
         didSet { pipeline?.setDrawOptions(drawOptions) }
     }
@@ -646,6 +650,7 @@ final class AppState {
     /// 推論プロセスを起動し直す（落ちたとき用）
     func restartSidecar() {
         guard !isRecording, !isImporting else { return }
+        sidecarSlow = false
         client?.stop()
         client = nil
         pipeline = nil
@@ -684,6 +689,7 @@ final class AppState {
             Task { @MainActor in
                 guard self.pipeline === pipeline else { return }
                 self.sidecarState = .ready
+                self.sidecarSlow = false
                 // 今のモードを人数によらず送る（サイドカーは 1 人モードで起動する）。複数人モードに切り替えられなければ
                 // サイドカーは 1 人モードのまま失敗を返し，onModeReply で画面のモードを戻す（再起動のたびに落ちないように）
                 self.requestPersonMode(pipeline)
@@ -739,6 +745,13 @@ final class AppState {
             sidecarState = .preparing("MediaPipe モデルを読み込み中…")
             self.client = client
             self.pipeline = pipeline
+            // 準備ができないまま長く続いたら「再起動」を出す（ready までは要求の期限が無く，止まったままになるため）
+            sidecarSlow = false
+            Task { [weak client] in
+                try? await Task.sleep(for: .seconds(Self.preparingRestartDelay))
+                guard let client, self.client === client, case .preparing = self.sidecarState else { return }
+                self.sidecarSlow = true
+            }
         } catch {
             sidecarState = .failed(error.localizedDescription)
         }

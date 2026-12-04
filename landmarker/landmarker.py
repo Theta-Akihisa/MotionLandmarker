@@ -33,7 +33,8 @@ Protocol (binary stdin / text stdout):
                               depth_assist.preview_jpeg）
              "depth_range"  : [近 m, 遠 m]（色の範囲．有効な画素の深度の 2〜98 パーセンタイル．小数 2 桁）
              新しい深度マップが無いフレームには付けない（表示側は最後に受け取った画像を出し続ける）
-  起動時に {"ready": true}，モード切り替え完了時に {"mode": 1|2} を出す．
+  起動の直後に {"pid": このプロセスの PID}（アプリが止まったサイドカーを uv と一緒に確実に終了させるため．古いアプリは読み飛ばす），
+  準備ができたら {"ready": true}，モード切り替え完了時に {"mode": 1|2} を出す．
   モードの検出器を作れなかったとき（yolo11n.pt を取得できないなど）は元のモードのまま {"mode": 元, "error": 理由} を返す．
   1 フレームの処理に失敗したときも必ず 1 行返す：{"t": ts, 空の人物（複数人モードは "people": [] も）, "error": 理由}．
   失敗が MAX_CONSECUTIVE_ERRORS フレーム続いたら終了する（終了コード 1）．
@@ -46,6 +47,8 @@ import base64
 import json
 import math
 import os
+import re
+import shutil
 import struct
 import sys
 import time
@@ -79,15 +82,17 @@ DEPTH_BITS = 16             # 制御メッセージの値は DEPTH_CONTROL 〜 D
 GEOMETRY_HOLD_FRAMES = 150
 # 1 フレームの処理の失敗がこれだけ続いたら終了する（1 回の失敗では止めず，空の結果を返して続ける）
 MAX_CONSECUTIVE_ERRORS = 30
+# モデルのダウンロードのソケットの 1 回の読み書きの期限（秒）．止まった接続で準備ができないまま待ち続けないように
+DOWNLOAD_TIMEOUT = 60
+SUPPORT_MODELS = os.path.expanduser("~/Library/Application Support/MotionLandmarker/models")
 
 
 def model_path(name: str) -> str:
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", name)
     if os.path.exists(here):
         return here
-    support = os.path.expanduser("~/Library/Application Support/MotionLandmarker/models")
-    os.makedirs(support, exist_ok=True)
-    path = os.path.join(support, name)
+    os.makedirs(SUPPORT_MODELS, exist_ok=True)
+    path = os.path.join(SUPPORT_MODELS, name)
     if not os.path.exists(path) and name in MODELS:
         download(MODELS[name], path)
     return path   # MODELS に無いもの（YOLO の重み）は呼び出し側がダウンロードする
@@ -99,11 +104,54 @@ def download(url: str, path: str) -> None:
     print(f"downloading {os.path.basename(path)}...", file=sys.stderr, flush=True)
     tmp = f"{path}.part{os.getpid()}"
     try:
-        urllib.request.urlretrieve(url, tmp)
+        # 接続・読み込みが DOWNLOAD_TIMEOUT 秒止まったら失敗にする（urlretrieve には期限が無い）
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+def pid_alive(pid: int) -> bool:
+    """pid のプロセスが動いているか."""
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def cleanup_models(folder: str) -> list[str]:
+    """以前のサイドカーが途中で終了して残した一時ファイルを片付ける（起動時）．
+    {名前}.part{pid}（ダウンロードの途中）は消す．{名前}.bad{pid}（読めなかったので脇に退けた重み）は，本体が無ければ戻し
+    （取り直しの途中で終了した．使えていた重みを失わないように），あれば消す．pid のプロセスが動いていれば（別のサイドカーが
+    使っている）触らない．したことを返す."""
+    done = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return done
+    for name in names:
+        m = re.fullmatch(r"(.+)\.(part|bad)(\d+)", name)
+        if m is None or pid_alive(int(m.group(3))):
+            continue
+        path = os.path.join(folder, name)
+        base = os.path.join(folder, m.group(1))
+        try:
+            if m.group(2) == "bad" and not os.path.exists(base):
+                os.replace(path, base)
+                done.append(f"restored {m.group(1)}")
+            else:
+                os.remove(path)
+                done.append(f"removed {name}")
+        except OSError as e:
+            print(f"{name} を片付けられません:", error_text(e), file=sys.stderr, flush=True)
+    return done
 
 
 def load_model(name: str, create):
@@ -113,8 +161,7 @@ def load_model(name: str, create):
     try:
         return create(path)
     except Exception as e:
-        support = os.path.expanduser("~/Library/Application Support/MotionLandmarker/models")
-        if os.path.dirname(os.path.abspath(path)) != os.path.abspath(support) or not os.path.exists(path):
+        if os.path.dirname(os.path.abspath(path)) != os.path.abspath(SUPPORT_MODELS) or not os.path.exists(path):
             raise
         print(f"{name} を読み込めないので取り直します: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         # 壊れていたのではない（取り直しても読めない・オフラインで取れない）ときに重みを失わないよう，脇に退けておき，
@@ -531,9 +578,14 @@ def main() -> int:
     # プロトコル用の標準出力を確保し，ライブラリ（ultralytics など）の print は標準エラーへ逃がす
     out = sys.stdout
     sys.stdout = sys.stderr
+    for note in cleanup_models(SUPPORT_MODELS):
+        print("models:", note, file=sys.stderr, flush=True)
     os.environ.setdefault("YOLO_VERBOSE", "False")
     depth = DepthRunner()
     try:
+        # アプリが止まったサイドカー（uv run の子）を確実に終了させられるよう，最初に PID を知らせる
+        out.write(dumps({"pid": os.getpid()}) + "\n")
+        out.flush()
         return serve(sys.stdin.buffer, out, depth)
     except BrokenPipeError:
         return 0    # アプリが先に終わった（標準出力の読み手がいない）

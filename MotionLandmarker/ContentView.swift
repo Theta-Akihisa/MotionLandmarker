@@ -505,6 +505,12 @@ struct ContentView: View {
             case .idle, .preparing:
                 ProgressView().controlSize(.small)
                 if case .preparing(let msg) = state.sidecarState { Text(msg) }
+                if state.sidecarSlow {
+                    // 準備が長く続いている（モデルのダウンロードが止まっているなど）
+                    Button("再起動") { state.restartSidecar() }
+                        .disabled(state.isRecording || state.isImporting)
+                        .help("推論プロセスの準備が \(Int(AppState.preparingRestartDelay)) 秒以上続いています．起動し直します")
+                }
             case .ready:
                 Circle().fill(.green).frame(width: 8, height: 8)
                 let depth = state.depthStatusText

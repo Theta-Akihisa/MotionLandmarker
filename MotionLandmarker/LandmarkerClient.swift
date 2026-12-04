@@ -5,7 +5,8 @@
 //  Python (uv) で動く MediaPipe Holistic サイドカーの起動と通信。
 //  stdin: [uint32 BE len][uint64 BE timestamp_ms][画像（JPEG．動画ファイルのフレームと深度推定を使うときは BMP．cv2.imdecode で読む）]
 //         len = 0 は制御メッセージ（timestamp の値：1 / 2 はモード，3 は検出器の作り直し，16〜31 は深度推定の設定．DepthConfig）
-//  stdout: 1 行 1 JSON（制御メッセージには必ず 1 行で応答する：{"mode": n} / {"depth": {...}}）
+//  stdout: 1 行 1 JSON（起動時に {"pid": n}，準備ができたら {"ready": true}．
+//          制御メッセージには必ず 1 行で応答する：{"mode": n} / {"depth": {...}}）
 //
 
 import Foundation
@@ -119,7 +120,9 @@ nonisolated enum SidecarBootstrap {
         }
     }
 
-    /// 前回の同期でできた環境（.venv に MediaPipe が入っている）があるか。同期に失敗しても，あればそれで起動する
+    /// 前回の同期でできた環境（.venv にサイドカーが読み込むパッケージ：MediaPipe・NumPy・OpenCV（本体の .so を含む）・
+    /// ultralytics が入っている）があるか。同期に失敗しても，あればそれで起動する（uv run --no-sync）。
+    /// 一部が欠けた環境（同期の中断など）で起動すると，読み込みに失敗して終了を繰り返すので使わない
     static func hasUsableEnvironment(project: URL) -> Bool {
         let fm = FileManager.default
         let venv = project.appendingPathComponent(".venv", isDirectory: true)
@@ -127,8 +130,14 @@ nonisolated enum SidecarBootstrap {
         let lib = venv.appendingPathComponent("lib", isDirectory: true)
         guard let pythons = try? fm.contentsOfDirectory(atPath: lib.path) else { return false }
         return pythons.contains { python in
-            python.hasPrefix("python") && fm.fileExists(atPath: lib.appendingPathComponent(python)
-                .appendingPathComponent("site-packages/mediapipe/__init__.py").path)
+            guard python.hasPrefix("python") else { return false }
+            let site = lib.appendingPathComponent(python, isDirectory: true)
+                .appendingPathComponent("site-packages", isDirectory: true)
+            let packages = ["mediapipe", "numpy", "cv2", "ultralytics"]
+            guard packages.allSatisfy({ fm.fileExists(atPath: site.appendingPathComponent("\($0)/__init__.py").path) })
+            else { return false }
+            let cv2 = (try? fm.contentsOfDirectory(atPath: site.appendingPathComponent("cv2").path)) ?? []
+            return cv2.contains { $0.hasPrefix("cv2") && $0.hasSuffix(".so") }
         }
     }
 
@@ -297,6 +306,9 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     private var running = false
     private var ready = false
     private var timedOut = false
+    /// サイドカー（python）の PID（起動時に {"pid": n} で知らせる）。uv run の子なので，期限切れで uv を SIGKILL したとき
+    /// python が残らないよう，こちらにも送る
+    private var sidecarPID: pid_t?
     /// 標準出力の読みかけの行（stdout の readabilityHandler の中だけで触る）
     private var lineBuffer = Data()
     /// 標準エラー出力の末尾（バイト列で溜め，終了時に復号する．UTF-8 の文字の途中で切れても読めるように）
@@ -376,14 +388,17 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
                 self.onExit?(status, String(log.suffix(4000)))
             }
         }
+        // 起動の前に動いていることにする（起動の直後に終了すると，終了の通知（running = false）の後に true に
+        // 戻してしまい，終了したのに動いていることになっていた）
+        lock.lock(); running = true; lock.unlock()
         do {
             try process.run()
         } catch {
+            lock.lock(); running = false; lock.unlock()
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             throw error
         }
-        lock.lock(); running = true; lock.unlock()
     }
 
     func stop() {
@@ -391,6 +406,28 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         stderrPipe.fileHandleForReading.readabilityHandler = nil
         try? stdinPipe.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
+        // 準備中（モデルのダウンロードなど）で標準入力を読んでいない python も，少し待って終わっていなければ止める
+        killSidecarLater(after: 5)
+    }
+
+    /// seconds 秒後に uv と python がまだ動いていれば SIGKILL を送る
+    private func killSidecarLater(after seconds: TimeInterval = 3) {
+        let process = self.process
+        let pid = locked { sidecarPID }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if let pid, Self.isPythonProcess(pid) { kill(pid, SIGKILL) }
+        }
+    }
+
+    /// pid が動いている python のプロセスか（終わった後に同じ番号が別のプロセスに使われていたら止めないように）
+    static func isPythonProcess(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard n > 0 else { return false }
+        let name = (String(cString: buf) as NSString).lastPathComponent.lowercased()
+        return name.hasPrefix("python")
     }
 
     private func appendStderr(_ data: Data) {
@@ -417,10 +454,8 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         stderrData.append(Data("\n[MotionLandmarker] \(what)が期限までに応答しないので，推論プロセスを終了します\n".utf8))
         lock.unlock()
         process.terminate()
-        let process = self.process
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
+        // SIGTERM で終わらなければ uv と python の両方に SIGKILL を送る（uv だけを止めると python が残ることがある）
+        killSidecarLater()
     }
 
     /// 送れる状態なら要求を登録する（推論中・未準備なら false）
@@ -507,7 +542,9 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         if let frame = LandmarkFrame(jsonLine: line) {
             finish { onResult?(frame) }
         } else if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-            if obj["ready"] as? Bool == true {
+            if let pid = obj["pid"] as? Int, obj["ready"] == nil {
+                lock.lock(); sidecarPID = pid_t(pid); lock.unlock()
+            } else if obj["ready"] as? Bool == true {
                 lock.lock(); ready = true; inFlight = nil; lock.unlock()
                 onReady?()
             } else if let m = obj["mode"] as? Int {
