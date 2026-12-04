@@ -13,6 +13,9 @@
 //      far5 で最初に人が見つかるまでが遅れていた。
 //    - 圧縮しない（24 bit の BMP．サイドカーは cv2.imdecode で読む）。Depth Pro 2 の焦点距離の推定は画素の値の小さな違い
 //      （JPEG の圧縮，1 の明るさの差）でも数 % 変わるため，Python 版と同じ画素にする。
+//  「OpenCV と同じ値」は OpenCV が同梱する FFmpeg の版に依存する：opencv-python 5.0.0.93（cv2 5.0.0，FFmpeg 7.1 =
+//  avcodec 61.19.101 / swscale 8.3.100）と一致することを確かめた。opencv-python-headless 5.1.0.95（cv2 5.1.0，
+//  swscale 10.1.102）は YCbCr → RGB の値が違い，同じ動画で約 50 % の値が 1〜3 違う（Python 版の cv2 の版が変わったら測り直す）。
 //
 
 import Accelerate
@@ -84,8 +87,8 @@ nonisolated enum InferenceImage {
         }
     }
 
-    /// BT.601 の YCbCr → RGB の変換表（FFmpeg 7.1 の swscale（libswscale/yuv2rgb.c の ff_yuv2rgb_c_init_tables，
-    /// 24 bit の場合）と同じ作り方）。OpenCV の cv2.VideoCapture は BGR24 への変換にこの表を使うので，同じ表で同じ値になる
+    /// BT.601 の YCbCr → RGB の変換表（FFmpeg 7.1 の swscale 8.3（libswscale/yuv2rgb.c の ff_yuv2rgb_c_init_tables，
+    /// 24 bit の場合）と同じ作り方．cv2 5.0.0 が同梱する版）。OpenCV の cv2.VideoCapture は BGR24 への変換にこの表を使うので，同じ表で同じ値になる
     /// （係数を固定小数点で丸めるため，式で計算した値より 1〜2 暗い）。
     /// 出力のチャンネルの値は luma[Y + offset]，offset は B: b[Cb]，G: gU[Cb] + gV[Cr]，R: r[Cr]
     struct SwscaleTable: Sendable {
