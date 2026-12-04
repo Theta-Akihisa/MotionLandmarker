@@ -176,8 +176,8 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         guard client.isReady, !client.isBusy else { return nil }
         // 動画ファイルのフレームと，深度推定を使うときは，画素を平均して縮小し，圧縮しない（BMP）で送る（Python 版は元の画像を
         // INTER_AREA で縮小して圧縮せずに使う）。Depth Pro 2 の焦点距離の推定（最初のフレームで 1 度だけ）が入力の画質に敏感で，
-        // 粗い縮小と JPEG の圧縮で距離が Python 版より大きく出ていた。1 人モードの Holistic も入力の差で Python 版と違う人を
-        // 選ぶことがあった。カメラ映像（深度推定なし）は従来どおり JPEG
+        // 粗い縮小と JPEG の圧縮で距離が Python 版より大きく出ていた。動画の処理のランドマークも Python 版に少し近づく
+        // （LISTEN2 の 300 フレームで肩の中点の x の差の最大 0.0027 → 0.0016）。カメラ映像（深度推定なし）は従来どおり JPEG
         let lossless = Self.sendsLossless(fromFile: fromFile, depthOn: queue.sync { depthConfig.on })
         guard let image = FrameEncoder.cgImage(from: pb),
               let jpeg = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return nil }
