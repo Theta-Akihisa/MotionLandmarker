@@ -326,9 +326,9 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             }
             if !sent { done.signal() }
         }
-        let limit = Date().addingTimeInterval(timeout)
+        let limit = UptimeDeadline(seconds: timeout)   // スリープ中は進まない（スリープから戻った直後に諦めない）
         while done.wait(timeout: .now() + 0.2) == .timedOut {
-            if isCancelled() || !client.isRunning || Date() > limit {
+            if isCancelled() || !client.isRunning || limit.isExpired() {
                 box.abandon()
                 depthReplyLock.lock()
                 if depthReplyWaiter?.1 === box { depthReplyWaiter = nil }
@@ -368,6 +368,16 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// サイドカーが空くまで待つ（ファイル入力の検証用）
     func waitUntilIdle() {
         while client.isReady && client.isBusy { usleep(1000) }
+    }
+
+    /// サイドカーが空くまで待つ。中止（isCancelled）されたら待つのをやめて false を返す（動画の処理用．
+    /// 推論が止まったときはサイドカーの期限で終了させられて抜ける）
+    func waitUntilIdle(isCancelled: () -> Bool) -> Bool {
+        while client.isReady && client.isBusy {
+            if isCancelled() { return false }
+            usleep(1000)
+        }
+        return true
     }
 }
 

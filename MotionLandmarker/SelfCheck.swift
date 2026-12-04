@@ -243,6 +243,10 @@ nonisolated enum SelfCheck {
         order.didSend(4)
         order.cancel(4)             // 送れなかった要求は取り消す
         check(order.reply() == 3 && order.reply() == nil, "応答：送れなかった要求は数えない")
+        // 期限はスリープ中に進まない時計（systemUptime）の値で測る
+        let deadline = UptimeDeadline(seconds: 35, now: 1000)
+        check(deadline.end == 1035 && !deadline.isExpired(now: 1035) && deadline.isExpired(now: 1035.01),
+              "期限：systemUptime の値から期限を決め，過ぎたら期限切れ")
         // 結果の行：読めない（以前の版の NaN など）が "t" で始まる行は，フレームの結果として扱う（待っている側を止めない）
         let nanLine = Data(#"{"t":12,"pose":[[NaN,0.1,0.2,1.0]],"face":[]}"#.utf8)
         check(LandmarkFrame(jsonLine: nanLine) == nil && LandmarkerClient.looksLikeFrameResult(nanLine),

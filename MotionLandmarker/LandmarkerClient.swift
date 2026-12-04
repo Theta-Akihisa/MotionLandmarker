@@ -205,6 +205,19 @@ nonisolated private final class SyncOutput: @unchecked Sendable {
     }
 }
 
+/// スリープ中は進まない時計（ProcessInfo.systemUptime）で測る期限。壁時計（Date）で測ると，スリープから戻った直後や
+/// 時計の変更で，進んでいる処理を期限切れとみなしてしまう
+nonisolated struct UptimeDeadline: Sendable {
+    /// 期限の時刻（systemUptime）
+    let end: TimeInterval
+
+    init(seconds: TimeInterval, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        end = now + seconds
+    }
+
+    func isExpired(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool { now > end }
+}
+
 /// 制御メッセージの応答と要求の対応付け（通し番号）。
 /// サイドカーは制御メッセージに送った順で 1 行ずつ応答するので，送った通し番号を順に積み，応答のたびに先頭を取り出す。
 /// 画面側は最後に要求した番号の応答だけを採用する（古い要求への応答で状態を書き戻さない）

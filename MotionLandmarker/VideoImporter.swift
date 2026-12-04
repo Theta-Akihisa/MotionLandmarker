@@ -20,7 +20,7 @@ nonisolated enum VideoImporter {
     }
 
     enum ImportError: LocalizedError {
-        case cannotOpen, noFrames, timeout(Int), recorder(Error), sidecarExited(Int), readFailed(Error?)
+        case cannotOpen, noFrames, timeout(Int), recorder(Error), sidecarExited(Int), readFailed(Error?), closeTimeout
         var errorDescription: String? {
             switch self {
             case .cannotOpen: return "動画を開けません"
@@ -29,15 +29,25 @@ nonisolated enum VideoImporter {
             case .recorder(let e): return "書き出しを開始できません: \(e.localizedDescription)"
             case .sidecarExited(let n): return "処理の途中で推論プロセスが終了しました（フレーム \(n)）"
             case .readFailed(let e): return "動画の読み出しに失敗しました" + (e.map { ": \($0.localizedDescription)" } ?? "")
+            case .closeTimeout: return "書き出しを閉じられません（\(Int(VideoImporter.closeTimeout)) 秒で終わりません）"
             }
         }
     }
+
+    /// 録画を閉じる（動画の末尾を書く）のを待つ期限（秒）
+    static let closeTimeout: TimeInterval = 60
+    /// 送れなかったフレーム（推論中と重なったなど）を送り直す回数
+    static let sendAttempts = 5
 
     /// バックグラウンドスレッドで呼ぶこと。`progress` は (処理済み, 総フレーム数の見込み)。
     static func run(videoURL: URL, outputRoot: URL, pipeline: LandmarkPipeline,
                     multiPerson: Bool = false,
                     progress: @escaping @Sendable (Int, Int) -> Void,
                     isCancelled: @escaping @Sendable () -> Bool) throws -> Result {
+        // 処理の間はアイドルスリープを止める（スリープの間は推論が進まず，長い動画の処理が終わらない）
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled], reason: "動画ファイルの処理")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let asset = AVURLAsset(url: videoURL)
         guard let track = asset.tracks(withMediaType: .video).first,
               let reader = try? AVAssetReader(asset: asset) else { throw ImportError.cannotOpen }
@@ -60,8 +70,9 @@ nonisolated enum VideoImporter {
             if status?.isOn != true { depthNote = status?.error ?? "深度推定の準備が応答しません" }
         }
         defer { if depth.on { pipeline.setDepth(depth) } }   // カメラ映像用の設定に戻す
-        // 処理の直前に送ったカメラのフレームの結果を流し切ってから待ち始める（onProcessed はファイルのフレームでだけ呼ばれる）
-        pipeline.waitUntilIdle()
+        // 処理の直前に送ったカメラのフレームの結果を流し切ってから待ち始める（onProcessed はファイルのフレームでだけ呼ばれる）。
+        // 中止したら待たない（中止した深度推定の同期の設定の応答（重みの読み込み）を待ち続けないように．下のループで抜ける）
+        _ = pipeline.waitUntilIdle(isCancelled: isCancelled)
         pipeline.drain()
         let done = DispatchSemaphore(value: 0)
         pipeline.onProcessed = { done.signal() }
@@ -74,12 +85,18 @@ nonisolated enum VideoImporter {
                 if isCancelled() { break }
                 guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
                 let ms = Int((CMSampleBufferGetPresentationTimeStamp(sb).seconds * 1000).rounded())
-                pipeline.waitUntilIdle()
-                guard pipeline.handleFileFrame(pb, ms) else {
-                    // 送れなかった：サイドカーが落ちていれば失敗（成功扱いにしない）。画像の変換に失敗しただけなら飛ばす
+                // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
+                // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
+                // （画像の変換に失敗したなど）飛ばす
+                var accepted = false
+                for attempt in 0..<sendAttempts {
+                    guard pipeline.waitUntilIdle(isCancelled: isCancelled) else { break }
+                    if pipeline.handleFileFrame(pb, ms) { accepted = true; break }
                     if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
-                    continue
+                    if attempt + 1 < sendAttempts { usleep(20_000) }
                 }
+                if isCancelled() { break }
+                guard accepted else { continue }
                 sent += 1
                 try waitProcessed(done, pipeline: pipeline, frame: sent)
                 if !recorderStarted {
@@ -110,18 +127,20 @@ nonisolated enum VideoImporter {
     /// 送ったフレームの処理が終わるのを待つ。短い刻みで待ち，サイドカーが終了したら失敗にする
     private static func waitProcessed(_ done: DispatchSemaphore, pipeline: LandmarkPipeline, frame: Int) throws {
         // サイドカーの期限（LandmarkerClient が止まったサイドカーを終了させる）より少しだけ長く待つ
-        let limit = Date().addingTimeInterval(LandmarkPipeline.fileFrameDeadline + 5)
+        // 期限はスリープ中に進まない時計（systemUptime）で測る（スリープから戻った直後に期限切れにしない）
+        let limit = UptimeDeadline(seconds: LandmarkPipeline.fileFrameDeadline + 5)
         while done.wait(timeout: .now() + 0.25) == .timedOut {
             if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(frame) }
-            if Date() > limit { throw ImportError.timeout(frame) }
+            if limit.isExpired() { throw ImportError.timeout(frame) }
         }
     }
 
+    /// 録画を閉じるのを待つ。closeTimeout 秒で終わらなければ諦めてエラーにする（書き出しが止まっても処理が終わるように）
     private static func stopRecordingAndWait(_ pipeline: LandmarkPipeline) -> (LandmarkRecorder?, Error?) {
         let finished = DispatchSemaphore(value: 0)
         let box = ResultBox()
         pipeline.stopRecording { r, e in box.set(r, e); finished.signal() }
-        finished.wait()
+        if finished.wait(timeout: .now() + closeTimeout) == .timedOut { return (nil, ImportError.closeTimeout) }
         return box.get()
     }
 
