@@ -214,6 +214,11 @@ class DepthModel:
 class DepthEstimator:
     """カメラ映像用：別のスレッドで最新のフレームだけを推定する（推定中に来たフレームは最新のもの以外捨てる）."""
 
+    # カメラを切り替えたら，この回数の推定は前に覚えた焦点距離を捨ててから推定する．
+    # 切り替えの直前に取り込んだ前のカメラのフレーム（推論のワーカーで処理を待っていたもの）が切り替えの後に
+    # 1 枚届くことがあり，1 回だけだとその前のカメラのフレームで焦点距離を覚え直してしまうため
+    FORGET_FOCAL_ESTIMATES = 2
+
     def __init__(self, model: str = MODEL):
         self._model_name = model
         self._lock = threading.Lock()
@@ -225,13 +230,21 @@ class DepthEstimator:
         self.device = ""
         self.last_ms = 0.0          # 直近の推定にかかった時間
         self.interval_ms = INTERVAL_MS  # 推定の間隔（Pipeline がモードに応じて変える）
-        self._reset_focal = False
+        self._camera_generation = 0     # カメラの切り替えの回数（reset_focal）
+        self._forget_focal = 0          # 焦点距離を捨ててから推定する残りの回数（推定のスレッドで捨てる）
         self._thread = threading.Thread(target=self._run, name="depth", daemon=True)
         self._thread.start()
 
     def reset_focal(self):
-        """次の推定の前に焦点距離を捨てる（カメラを切り替えたとき．画角が違えば焦点距離も違う）."""
-        self._reset_focal = True
+        """カメラの切り替え（GUI のスレッドから呼ぶ．待たない）：覚えている焦点距離（画角が違えば焦点距離も違う）と，
+        前のカメラの深度マップ・待っているフレームを捨てる．推定中だった前のカメラのフレームの結果も使わない．
+        焦点距離は推定のスレッドが次の推定の前に捨てる（推定中に捨てると，その推定の終わりに前のカメラの焦点距離を
+        覚え直すため）．切り替えの後に前のカメラのフレームが届いてもよいよう，FORGET_FOCAL_ESTIMATES 回捨て直す."""
+        with self._cond:
+            self._camera_generation += 1
+            self._forget_focal = self.FORGET_FOCAL_ESTIMATES
+            self._pending = None
+            self._latest = None
 
     def submit(self, bgr: np.ndarray, timestamp_ms: int):
         with self._cond:
@@ -277,11 +290,14 @@ class DepthEstimator:
                     return
                 bgr, ts = self._pending
                 self._pending = None
+                generation = self._camera_generation
+                forget = self._forget_focal > 0
+                if forget:
+                    self._forget_focal -= 1
+            if forget:
+                model.f_px_full = model.full_width = None
             t = time.monotonic()
             try:
-                if self._reset_focal:
-                    self._reset_focal = False
-                    model.f_px_full = model.full_width = None
                 d = model.estimate(bgr, ts)
             except Exception as e:
                 self.error = f"{type(e).__name__}: {e}"
@@ -290,6 +306,8 @@ class DepthEstimator:
             self.last_ms = (time.monotonic() - t) * 1000
             self.error = None       # 一時的な失敗から戻ったら「使えません」の表示を消す
             with self._lock:
+                if generation != self._camera_generation:
+                    continue        # 推定中にカメラが切り替わった（前のカメラのフレーム．焦点距離は次の推定の前に捨てる）
                 self._latest = d
             # GPU を YOLO と分け合うため，次の推定まで間を空ける（その間に来たフレームは最新のものだけ残る）
             # （止めるとき（close）はすぐ起きる）

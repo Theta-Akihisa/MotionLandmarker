@@ -62,6 +62,7 @@ class Pipeline:
         # 1 人モードは距離と肩幅の更新に使い，常に SINGLE_INTERVAL_MS ごと（YOLO が無いので GPU の取り合いは無い）
         self._depth_needed = True
         self._depth_last_submit = -10**9
+        self._camera_changed = False                  # カメラを切り替えた（次のフレームで覚えている距離・肩幅と深度の画像を捨てる）
         self.lock = threading.Lock()
         self.recorder: Recorder | None = None
         # 録画の開始の予約（出力先，名前，複数人か）．録画のサイズを決めるため，次に処理するフレームで Recorder を作る
@@ -89,7 +90,10 @@ class Pipeline:
     def reset_depth_focal(self):
         """カメラを切り替えたら，深度推定が覚えている焦点距離を捨てて推定し直させる
         （同じ幅のまま画角の違うカメラに替わると，前のカメラの焦点距離で距離を計算し続けるため）．
-        GUI のスレッドから呼ぶので，推定のスレッドには印を立てるだけにする（次の推定の前に捨てる）."""
+        前のカメラの深度マップ・待っているフレームも捨てる（depth.DepthEstimator.reset_focal）．
+        GUI のスレッドから呼ぶので待たない（ロックを取らない）．検出器が覚えている距離・肩幅と深度の画像は，
+        推論のスレッドが次のフレームで捨てる."""
+        self._camera_changed = True
         a = self._depth_async
         if a is not None:
             a.reset_focal()
@@ -107,6 +111,11 @@ class Pipeline:
         return "深度：準備中"
 
     def _depth_for(self, bgr: np.ndarray, timestamp_ms: int) -> "D.DepthMap | None":
+        if self._camera_changed:
+            # 前のカメラの深度マップから求めた距離・肩幅（GEOMETRY_HOLD_FRAMES まで使い続ける）と深度の画像を使わない
+            self._camera_changed = False
+            self.detector.clear_geometry()
+            self._depth_view = None
         if not self.depth_enabled:
             if self._depth_async is not None:
                 # ここ（ロックの中）では待たない．終わるのを待つのは close() で

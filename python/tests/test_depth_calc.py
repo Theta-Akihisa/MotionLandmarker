@@ -208,10 +208,122 @@ def test_not_installed(monkeypatch):
     p.close()
 
 
-def test_depth_estimator_reset_focal_flag():
-    """reset_focal は推定のスレッドに印を立てるだけ（次の推定の前に焦点距離を捨てる）."""
-    from motionlandmarker import depth as D
-    e = D.DepthEstimator.__new__(D.DepthEstimator)
-    e._reset_focal = False
+class _GatedModel:
+    """DepthModel の偽物．estimate は release() されるまで止まる．焦点距離は本物と同じく，無ければ推定して覚える
+    （カメラ i のフレームの焦点距離は 100 * i．覚えていればそれを使う）."""
+    instances: list["_GatedModel"] = []
+
+    def __init__(self, *a, **k):
+        import threading
+        self.device = "cpu"
+        self.f_px_full = self.full_width = None
+        self.calls = []                 # (カメラ, 推定の前に覚えていた焦点距離)
+        self.started = threading.Semaphore(0)
+        self.go = threading.Semaphore(0)
+        _GatedModel.instances.append(self)
+
+    def estimate(self, bgr, ts):
+        cam = int(bgr[0, 0, 0])
+        self.calls.append((cam, self.f_px_full))
+        self.started.release()
+        assert self.go.acquire(timeout=10)
+        if self.f_px_full is None:
+            self.f_px_full, self.full_width = 100.0 * cam, bgr.shape[1]
+        return D.DepthMap(np.ones((4, 4), np.float32), self.f_px_full, ts)
+
+
+def _frame(cam):
+    return np.full((4, 4, 3), cam, np.uint8)
+
+
+@pytest.fixture
+def gated(monkeypatch):
+    import time
+    _GatedModel.instances.clear()
+    monkeypatch.setattr(D, "DepthModel", _GatedModel)
+    e = D.DepthEstimator()
+    e.interval_ms = 0
+    t0 = time.monotonic()
+    while not _GatedModel.instances and time.monotonic() - t0 < 10:
+        time.sleep(0.01)
+    m = _GatedModel.instances[0]
+
+    def run(cam, ts):
+        """カメラ cam のフレームを送り，推定を 1 回終わらせる."""
+        e.submit(_frame(cam), ts)
+        assert m.started.acquire(timeout=10)
+        m.go.release()
+
+    def wait(cond):
+        t0 = time.monotonic()
+        while not cond() and time.monotonic() - t0 < 10:
+            time.sleep(0.01)
+        return cond()
+
+    yield e, m, run, wait
+    m.go.release(10)
+    e.close(5)
+
+
+def test_depth_estimator_reset_drops_pending_and_latest(gated):
+    """カメラの切り替え：前のカメラの深度マップと待っているフレームを捨てる."""
+    e, m, run, wait = gated
+    run(1, 0)
+    assert wait(lambda: e.latest_any() is not None and e.latest_any().timestamp_ms == 0)
+    e.submit(_frame(1), 33)              # 推定中のフレームの後ろで待つ
+    assert m.started.acquire(timeout=10)
+    e.submit(_frame(1), 66)
     e.reset_focal()
-    assert e._reset_focal is True
+    assert e.latest_any() is None and e.latest(66) is None and e._pending is None
+    m.go.release()                       # 推定中だった前のカメラのフレーム（33）
+    run(2, 100)
+    assert wait(lambda: e.latest_any() is not None)
+    assert e.latest_any().timestamp_ms == 100 and [c for c, _ in m.calls] == [1, 1, 2]   # 66 は推定しない
+
+
+def test_depth_estimator_discards_result_of_estimate_in_progress(gated):
+    """推定中にカメラを切り替えたら，その（前のカメラのフレームの）結果は使わない．焦点距離は次の推定で覚え直す."""
+    e, m, run, wait = gated
+    e.submit(_frame(1), 0)
+    assert m.started.acquire(timeout=10)
+    e.reset_focal()
+    m.go.release()
+    run(2, 33)
+    assert wait(lambda: e.latest_any() is not None)
+    d = e.latest_any()
+    assert d.timestamp_ms == 33 and d.f_px == 200.0
+    assert m.calls == [(1, None), (2, None)]
+
+
+def test_depth_estimator_forgets_focal_despite_stale_frame(gated):
+    """切り替えの後に前のカメラのフレームが 1 枚届いても，次の推定でも焦点距離を覚え直す．3 回目からは使い回す."""
+    e, m, run, wait = gated
+    run(1, 0)
+    assert wait(lambda: e.latest_any() is not None)
+    e.reset_focal()
+    run(1, 33)       # 切り替えの前に取り込んだ前のカメラのフレーム
+    run(2, 66)
+    run(2, 100)
+    assert wait(lambda: e.latest_any() is not None and e.latest_any().timestamp_ms == 100)
+    assert m.calls == [(1, None), (1, None), (2, None), (2, 200.0)]
+    assert e.latest_any().f_px == 200.0
+
+
+def test_pipeline_camera_change_clears_held_geometry_and_view(monkeypatch):
+    """Pipeline.reset_depth_focal は待たずに印を立て，推論のスレッドが次のフレームで距離・肩幅と深度の画像を捨てる."""
+    p = Pipeline(MODE_SINGLE)
+    resets, cleared = [], []
+
+    class A:
+        def reset_focal(self):
+            resets.append(1)
+    p._depth_async = A()
+    monkeypatch.setattr(p.detector, "clear_geometry", lambda: cleared.append(1))
+    p._depth_view = D.DepthView(None)
+    p.reset_depth_focal()
+    assert resets == [1] and cleared == [] and p._depth_view is not None
+    p._depth_async = None
+    p.depth_enabled = False
+    p._depth_for(np.zeros((4, 4, 3), np.uint8), 0)
+    assert cleared and p._depth_view is None and not p._camera_changed
+    p.close()
