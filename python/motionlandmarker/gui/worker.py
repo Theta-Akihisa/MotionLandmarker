@@ -6,10 +6,9 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, Signal, Slot
 
-from ..detectors import MODE_SINGLE
+from ..detectors import MODE_SINGLE, is_multi
 from ..importer import import_video
 from ..pipeline import Pipeline
 
@@ -48,9 +47,7 @@ class Worker(QObject):
         if self.closing.is_set():
             return
         try:
-            dummy = np.zeros((360, 640, 3), np.uint8)
-            self.pipeline.process(dummy, 0)
-            self.pipeline.reset_timing()
+            self.pipeline.prepare()
             self.ready.emit()
         except Exception as e:
             self.failed.emit(str(e))
@@ -76,18 +73,17 @@ class Worker(QObject):
             return
         self.busy.set()
         old = self.pipeline.mode
-        dummy = np.zeros((360, 640, 3), np.uint8)
         try:
             self.pipeline.set_mode(mode)
-            self.pipeline.process(dummy, 0)     # 検出器はここで作られる（失敗するならここ）
-            self.pipeline.reset_timing()
+            # 分割 ↔ 重複 は検出が同じで検出器を作り直さないので，ダミーを流さない
+            if is_multi(mode) != is_multi(old):
+                self.pipeline.prepare()         # 検出器はここで作られる（失敗するならここ）
             self.mode_changed.emit(mode)
         except Exception as e:
             msg = str(e).strip() or type(e).__name__
             try:
                 self.pipeline.set_mode(old)
-                self.pipeline.process(dummy, 0)
-                self.pipeline.reset_timing()
+                self.pipeline.prepare()
             except Exception as e2:
                 msg += f"（元のモードにも戻せません: {e2}）"
             self.mode_failed.emit(self.pipeline.mode, msg)

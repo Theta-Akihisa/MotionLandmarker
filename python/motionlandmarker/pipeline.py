@@ -145,8 +145,18 @@ class Pipeline:
             self.previous = None
             self.previous_by_slot = {}
 
-    def process(self, bgr: np.ndarray, timestamp_ms: int):
-        """フレーム（BGR）を処理して Processed を返す."""
+    def prepare(self):
+        """検出器を先に作っておく（真っ黒のダミーのフレームを 1 枚処理する．起動時とモードの切り替え）．
+        ダミーは直前のフレームと同じ縦横比で作る（検出器は入力のサイズが変わると作り直すため，4:3 のカメラで
+        16:9 のダミーを流すと，ダミーと次のフレームで 2 回作り直していた）．深度推定と録画には使わない."""
+        w, h = self.frame_size
+        iw = INFERENCE_WIDTH
+        ih = max(2, int(round(h * iw / w)))
+        self.process(np.zeros((ih, iw, 3), np.uint8), 0, dummy=True)
+        self.reset_timing()
+
+    def process(self, bgr: np.ndarray, timestamp_ms: int, dummy: bool = False):
+        """フレーム（BGR）を処理して Processed を返す．dummy は prepare のダミー（深度推定・録画・入力サイズの記録をしない）."""
         if bgr is None or bgr.ndim != 3 or bgr.shape[0] < 2 or bgr.shape[1] < 2:
             raise ValueError(f"invalid frame: {None if bgr is None else bgr.shape}")
         h, w = bgr.shape[:2]
@@ -155,12 +165,13 @@ class Pipeline:
         small = cv2.resize(bgr, (iw, ih), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         with self.lock:
-            depth = self._depth_for(bgr, timestamp_ms)
-            self.depth_used = depth is not None
+            depth = None if dummy else self._depth_for(bgr, timestamp_ms)
             frame = self.detector.detect(rgb, timestamp_ms, depth)
-            self._depth_needed = D.crops_overlap([p.bbox for p in frame.numbered_people() if p.bbox is not None])
+            if not dummy:
+                self.depth_used = depth is not None
+                self._depth_needed = D.crops_overlap([p.bbox for p in frame.numbered_people() if p.bbox is not None])
+                self.frame_size = (w, h)
             frame.timestamp_ms = timestamp_ms   # 単調補正された値ではなく元の時刻を記録する
-            self.frame_size = (w, h)
             metrics = M.compute(frame, self.previous)
             self.previous = frame
             # 人物番号ごとの指標（速度は同じ番号の前フレームとの差．前フレームにいなければ出ない）．
@@ -195,7 +206,7 @@ class Pipeline:
                     aspect = self.tile_aspects.get(count, renderer.TILE_ASPECT)
                     tiles = renderer.person_tiles(people, bgr, (w, h), style, self.draw_options, aspect)
             recording_error = None
-            if self._pending_recording is not None:
+            if self._pending_recording is not None and not dummy:
                 # 録画のサイズはこのフレームのサイズ（前の入力のサイズを使わないように）
                 root, stem, multi = self._pending_recording
                 self._pending_recording = None
@@ -204,7 +215,7 @@ class Pipeline:
                 except Exception as e:
                     recording_error = f"{type(e).__name__}: {e}"
             recording_stopped = None
-            if self.recorder is not None:
+            if self.recorder is not None and not dummy:
                 self.recorder.depth_on |= self.depth_enabled    # 1 人モードの距離と肩幅（{stem}_depth.json）を書くか
                 try:
                     self.recorder.append(frame, bgr, metrics)
