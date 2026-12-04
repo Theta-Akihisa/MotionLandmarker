@@ -141,7 +141,8 @@ def _json_points(rows, cols: int) -> np.ndarray:
 
 
 def _opt_float(v) -> float | None:
-    return float(v) if isinstance(v, (int, float)) else None
+    """数値なら float，それ以外（null，文字列，NaN・無限大）は None（値なし）."""
+    return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else None
 
 
 _TOKEN_MARGIN = 64      # バッファの終わりからこの文字数以内の失敗は，切れた語の途中かもしれない（それより長い語は無い）
@@ -339,8 +340,11 @@ class DepthTrack:
             if not isinstance(row, dict):
                 continue
             frame = row.get("frame", i)
+            # frame が数値でない・NaN・無限大（手で書き換えたファイルなど）なら行の位置を使う（int() が例外にならないように）
+            if not isinstance(frame, (int, float)) or not math.isfinite(frame):
+                frame = i
             # キーの省略と null はどちらも「値なし」
-            values[int(frame) if isinstance(frame, (int, float)) else i] = (
+            values[int(frame)] = (
                 _opt_float(row.get("distance_m")), _opt_float(row.get("shoulder_m")))
         return cls(values)
 

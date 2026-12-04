@@ -422,3 +422,19 @@ def test_metrics_csv_with_blank_lines(tmp_path):
     if t is None:
         pytest.skip("metrics CSV を直接読む関数名が違う")
     assert len(t) == len(lines) - 1
+
+
+def test_depth_track_non_finite(tmp_path):
+    """depth.json の frame が NaN・無限大でも開ける（行の位置を使う）．距離・肩幅の NaN・無限大は値なし."""
+    t = DepthTrack.from_rows([{"frame": float("nan"), "distance_m": 1.5}, {"frame": float("inf"), "shoulder_m": 0.3},
+                              {"frame": float("-inf"), "distance_m": float("nan"), "shoulder_m": float("inf")}])
+    assert t.at(0) == (1.5, None) and t.at(1) == (None, 0.3) and t.at(2) == (None, None)
+    # ファイルに NaN / Infinity / -Infinity と書かれている（json.load は読める）
+    r = _record(tmp_path, "single", _single_frames(), multi=False, depth_on=True)
+    (r.json_dir / "single_depth.json").write_text(
+        '[{"frame": NaN, "distance_m": 2.0}, {"frame": Infinity, "shoulder_m": 0.4},'
+        ' {"frame": -Infinity, "distance_m": NaN}, {"frame": 3, "distance_m": Infinity, "shoulder_m": 0.5}]',
+        encoding="utf-8")
+    track = DepthTrack.load_for_video(r.overlay_url)
+    assert track.at(0) == (2.0, None) and track.at(1) == (None, 0.4) and track.at(2) == (None, None)
+    assert track.at(3) == (None, 0.5)
