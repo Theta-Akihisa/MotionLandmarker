@@ -182,7 +182,13 @@ final class AppState {
             let result = Result { try SidecarBootstrap.sync(uv: uv, project: project, withDepth: true) }
             await MainActor.run {
                 self.isInstallingDepth = false
-                guard self.pipeline === pipeline, self.depthEnabled else { return }
+                guard self.depthEnabled else { return }
+                guard self.pipeline === pipeline else {
+                    // 入れている間にサイドカーが再起動した：新しいサイドカーの onReady は入れている最中で送れなかったので，
+                    // 今のサイドカーに送り直す（まだ準備中なら，準備ができたときに onReady が送る）
+                    if self.sidecarState == .ready, self.depthFailure == nil { self.applyDepth() }
+                    return
+                }
                 if case .failure(let e) = result {
                     self.depthFailure = "深度推定の依存関係を入れられません: \(e.localizedDescription)"
                     return
