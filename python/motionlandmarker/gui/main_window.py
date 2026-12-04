@@ -1104,6 +1104,8 @@ class MainWindow(QMainWindow):
         self.btn_import.clicked.disconnect()
         self.btn_import.clicked.connect(self._cancel_import)
         self._refresh_buttons()
+        # 前の処理の中止の印を下ろしてから始める（ワーカーは下ろさない．始まる前の中止・終了を消さないように）
+        self.wt.worker.cancel_import.clear()
         self._run_import.emit(path, str(self.output_root), is_multi(self.person_mode))
 
     def _cancel_import(self):

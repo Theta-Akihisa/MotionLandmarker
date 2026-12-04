@@ -28,7 +28,11 @@ class Worker(QObject):
         super().__init__()
         self.pipeline = Pipeline(MODE_SINGLE)
         self.busy = threading.Event()
+        # 動画の処理の中止の印．立てるのは GUI（中止・終了），下ろすのも GUI（処理を始める直前）．
+        # ワーカーは下ろさない（処理を始める前に立てられた中止を消してしまわないように）
         self.cancel_import = threading.Event()
+        # ウィンドウを閉じた（WorkerThread.stop）．この後にキューから出てくる処理はしない
+        self.closing = threading.Event()
         # 動画の処理中の表示用の結果を GUI がまだ受け取っていない（GUI が _on_result で下ろす）．
         # 処理は GUI を待たずに進むので，受け取っていない間は次の結果を送らない（キューに溜めない）
         self.display_pending = threading.Event()
@@ -41,6 +45,8 @@ class Worker(QObject):
     @Slot()
     def warm_up(self):
         """モデルを先に読み込む（最初のフレームで待たされないように）."""
+        if self.closing.is_set():
+            return
         try:
             dummy = np.zeros((360, 640, 3), np.uint8)
             self.pipeline.process(dummy, 0)
@@ -51,6 +57,9 @@ class Worker(QObject):
 
     @Slot(object, int)
     def process(self, bgr, ms: int):
+        if self.closing.is_set():
+            self.busy.clear()
+            return
         try:
             self.result.emit(self.pipeline.process(bgr, ms))
         except Exception as e:
@@ -63,6 +72,8 @@ class Worker(QObject):
     def set_mode(self, mode: int):
         """モードを切り替え，検出器を先に作っておく．作れなかったら（ultralytics が無い，YOLO の重みの
         ダウンロードの失敗など）元のモードに戻し，戻したモードと理由を mode_failed で知らせる."""
+        if self.closing.is_set():
+            return
         self.busy.set()
         old = self.pipeline.mode
         dummy = np.zeros((360, 640, 3), np.uint8)
@@ -85,8 +96,9 @@ class Worker(QObject):
 
     @Slot(str, str, bool)
     def run_import(self, video: str, output_root: str, multi: bool):
+        if self.closing.is_set():
+            return      # 閉じた後（ファイルを選んだ直後に閉じた）．処理も書き出しもしない
         self.busy.set()
-        self.cancel_import.clear()
         self.display_pending.clear()
         try:
             r = import_video(Path(video), Path(output_root), self.pipeline, multi,
@@ -136,6 +148,7 @@ class WorkerThread:
         後片付け（shutdown）はワーカーのスレッドのキューに積むので，処理中の動画（run_import）が中止して
         戻ってから実行される．shutdown の最後にイベントループを止めるので，ここではスレッドの終了を待つだけでよい
         （quit を先に呼ぶと，積んだ shutdown が実行されないまま止まることがある）．"""
+        self.worker.closing.set()
         self.worker.cancel_import.set()
         QMetaObject.invokeMethod(self.worker, "shutdown", Qt.ConnectionType.QueuedConnection)
         finished = self.thread.wait(self.STOP_TIMEOUT_MS if timeout_ms is None else timeout_ms)
