@@ -327,3 +327,33 @@ def test_pipeline_camera_change_clears_held_geometry_and_view(monkeypatch):
     p._depth_for(np.zeros((4, 4, 3), np.uint8), 0)
     assert cleared and p._depth_view is None and not p._camera_changed
     p.close()
+
+
+def test_pipeline_does_not_submit_first_frame_after_camera_change(monkeypatch):
+    """カメラの切り替えの直後のフレーム（前のカメラのものかもしれない）は深度推定に送らず，次のフレームから送る."""
+    p = Pipeline(MODE_SINGLE)
+    submitted, resets = [], []
+
+    class A:
+        interval_ms = 0
+
+        def submit(self, bgr, ts):
+            submitted.append(ts)
+
+        def latest(self, now):
+            return None
+
+        def reset_focal(self):
+            resets.append(1)
+    monkeypatch.setattr(D, "enable_gpu_lock", lambda: None)
+    p._depth_async = A()
+    p.depth_enabled = True
+    img = np.zeros((4, 4, 3), np.uint8)
+    p._depth_for(img, 0)
+    p.reset_depth_focal()
+    p._depth_for(img, 1000)
+    p._depth_for(img, 2000)
+    assert submitted == [0, 2000] and resets == [1]
+    p._depth_async = None
+    p.depth_enabled = False
+    p.close()

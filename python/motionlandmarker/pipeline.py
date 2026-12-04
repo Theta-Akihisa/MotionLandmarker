@@ -111,7 +111,8 @@ class Pipeline:
         return "深度：準備中"
 
     def _depth_for(self, bgr: np.ndarray, timestamp_ms: int) -> "D.DepthMap | None":
-        if self._camera_changed:
+        camera_changed = self._camera_changed
+        if camera_changed:
             # 前のカメラの深度マップから求めた距離・肩幅（GEOMETRY_HOLD_FRAMES まで使い続ける）と深度の画像を使わない
             self._camera_changed = False
             self.detector.clear_geometry()
@@ -140,7 +141,10 @@ class Pipeline:
             interval = D.INTERVAL_MS if self._depth_needed else D.IDLE_INTERVAL_MS
         else:
             interval = self._depth_async.interval_ms = D.SINGLE_INTERVAL_MS
-        if timestamp_ms - self._depth_last_submit >= interval or timestamp_ms < self._depth_last_submit:
+        # 切り替えの直後のフレームは深度推定に送らない（切り替えの前に取り込んで推論のワーカーで待っていた前のカメラの
+        # フレームのことがあり，その深度マップが新しいカメラのフレームに使われないように．次のフレームから送る）
+        if not camera_changed and (timestamp_ms - self._depth_last_submit >= interval
+                                   or timestamp_ms < self._depth_last_submit):
             self._depth_async.submit(bgr, timestamp_ms)
             self._depth_last_submit = timestamp_ms
         return self._depth_async.latest(timestamp_ms)
