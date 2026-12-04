@@ -55,7 +55,7 @@ nonisolated enum VideoImporter {
         let asset = AVURLAsset(url: videoURL)
         guard let track = asset.tracks(withMediaType: .video).first else { throw ImportError.cannotOpen }
         let fps = Double(track.nominalFrameRate)
-        let total = Int((asset.duration.seconds * fps).rounded())
+        let total = estimatedFrameCount(durationSeconds: asset.duration.seconds, fps: fps)
         // サイドカーへ送る推論用の画像は Python 版（OpenCV）に揃える（InferenceImage）。色空間の情報が無い動画は
         // AVFoundation が BT.709 として RGB にするが OpenCV は BT.601 とするので，同じトラックを YCbCr でも受け取り，
         // OpenCV（swscale）と同じ変換表で BT.601 の RGB にする。情報がある動画はその情報に従う（BGRA をそのまま使う）
@@ -284,6 +284,14 @@ nonisolated enum VideoImporter {
             }
             return v
         }
+    }
+
+    /// 総フレーム数の見込み（進み具合の表示だけに使う）。長さ・フレームレートが分からない（NaN・無限大）か Int に
+    /// 収まらない動画では 0（表示は処理済みの数を総数とする）
+    static func estimatedFrameCount(durationSeconds: Double, fps: Double) -> Int {
+        let n = (durationSeconds * fps).rounded()
+        guard n.isFinite, n > 0 else { return 0 }
+        return Int(exactly: n) ?? 0
     }
 
     /// 空の編集の区間に AVAssetReader が返すフレーム（全画素 0）か。そのフレームは区間の始めの時刻に来る。

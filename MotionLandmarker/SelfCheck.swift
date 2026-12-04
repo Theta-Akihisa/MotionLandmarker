@@ -370,6 +370,15 @@ nonisolated enum SelfCheck {
               && emptyEdit(0, 0.02) && !emptyEdit(0.019987, 0.02) && emptyEdit(0, 0.004)
               && !VideoImporter.isEmptyEditFrame(.zero, emptyRanges: [], frameDuration: 1.0 / 30),
               "動画の読み出し：先頭の空の編集の区間に返る全画素 0 のフレームを捨てる（区間の終わりの直前の本来のフレームは残す）")
+        check(VideoImporter.estimatedFrameCount(durationSeconds: 10, fps: 29.97) == 300
+              && VideoImporter.estimatedFrameCount(durationSeconds: .nan, fps: 30) == 0
+              && VideoImporter.estimatedFrameCount(durationSeconds: .infinity, fps: 30) == 0
+              && VideoImporter.estimatedFrameCount(durationSeconds: -.infinity, fps: 30) == 0
+              && VideoImporter.estimatedFrameCount(durationSeconds: 10, fps: .nan) == 0
+              && VideoImporter.estimatedFrameCount(durationSeconds: .infinity, fps: 0) == 0
+              && VideoImporter.estimatedFrameCount(durationSeconds: 10, fps: 0) == 0
+              && VideoImporter.estimatedFrameCount(durationSeconds: 1e300, fps: 30) == 0,
+              "動画の読み出し：総フレーム数の見込みは長さ・フレームレートが NaN・無限大・大きすぎでも落ちずに 0")
         // 回転のメタデータ（preferredTransform の a, b）→ 表示の向きにする回転（cv2.VideoCapture と同じ向き．
         // ffmpeg の -display_rotation 90 / -90 / 180 / -display_hflip / 90 と hflip で作った動画の preferredTransform と cv2 の結果）
         check(VideoRotation(transformA: 1, b: 0) == .none && VideoRotation(transformA: 0, b: -1) == .clockwise270
