@@ -383,6 +383,12 @@ nonisolated enum SelfCheck {
               && VideoImporter.estimatedFrameCount(durationSeconds: 10, fps: 0) == 0
               && VideoImporter.estimatedFrameCount(durationSeconds: 1e300, fps: 30) == 0,
               "動画の読み出し：総フレーム数の見込みは長さ・フレームレートが NaN・無限大・大きすぎでも落ちずに 0")
+        check(VideoImporter.presentationMs(CMTime(value: 1001, timescale: 30000)) == 33
+              && VideoImporter.presentationMs(.zero) == 0
+              && VideoImporter.presentationMs(CMTime(value: .max, timescale: 1)) == nil
+              && VideoImporter.presentationMs(CMTime(value: .min, timescale: 1)) == nil
+              && VideoImporter.presentationMs(.invalid) == nil,
+              "動画の読み出し：サンプルの時刻の ms は Int に収まらなければ nil（落ちずにそのサンプルを飛ばす）")
         // 回転のメタデータ（preferredTransform の a, b）→ 表示の向きにする回転（cv2.VideoCapture と同じ向き．
         // ffmpeg の -display_rotation 90 / -90 / 180 / -display_hflip / 90 と hflip で作った動画の preferredTransform と cv2 の結果）
         check(VideoRotation(transformA: 1, b: 0) == .none && VideoRotation(transformA: 0, b: -1) == .clockwise270

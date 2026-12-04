@@ -117,7 +117,8 @@ nonisolated enum VideoImporter {
                     guard pts.isNumeric else { continue }
                     if let resumeAfter, pts <= resumeAfter { continue }   // 開き直す前に送ったフレーム
                     if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
-                    let ms = Int((pts.seconds * 1000).rounded())
+                    // ms が Int に収まらない時刻（壊れた動画）のサンプルも飛ばす
+                    guard let ms = Self.presentationMs(pts) else { continue }
                     // 同じ時刻の YCbCr のフレーム（無ければ BGRA から作る）
                     let yuvPB = yuvOutput.flatMap { o in
                         aligner.take(pts) {
@@ -292,6 +293,11 @@ nonisolated enum VideoImporter {
         let n = (durationSeconds * fps).rounded()
         guard n.isFinite, n > 0 else { return 0 }
         return Int(exactly: n) ?? 0
+    }
+
+    /// サンプルの時刻（ms．四捨五入）。NaN・無限大か Int に収まらない時刻なら nil（Int(_:) はトラップする）
+    static func presentationMs(_ pts: CMTime) -> Int? {
+        Int(exactly: (pts.seconds * 1000).rounded())
     }
 
     /// 空の編集の区間に AVAssetReader が返すフレーム（全画素 0）か。そのフレームは区間の始めの時刻に来る。
