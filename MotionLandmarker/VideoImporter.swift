@@ -94,17 +94,18 @@ nonisolated enum VideoImporter {
                 // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
                 // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
                 // （画像の変換に失敗したなど）飛ばす
-                var accepted = false
+                var deadline: TimeInterval?
                 for attempt in 0..<sendAttempts {
                     guard pipeline.waitUntilIdle(isCancelled: isCancelled) else { break }
-                    if pipeline.handleFileFrame(pb, ms) { accepted = true; break }
+                    deadline = pipeline.handleFileFrame(pb, ms)
+                    if deadline != nil { break }
                     if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
                     if attempt + 1 < sendAttempts { usleep(20_000) }
                 }
                 if isCancelled() { break }
-                guard accepted else { continue }
+                guard let deadline else { continue }
                 sent += 1
-                try waitProcessed(done, pipeline: pipeline, frame: sent)
+                try waitProcessed(done, pipeline: pipeline, frame: sent, deadline: deadline)
                 if !recorderStarted {
                     // 録画サイズは最初のフレームから決まる（カメラと同じ流れ）。先頭フレームは記録に含めない
                     do { try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: multiPerson) } catch {
@@ -131,10 +132,12 @@ nonisolated enum VideoImporter {
     }
 
     /// 送ったフレームの処理が終わるのを待つ。短い刻みで待ち，サイドカーが終了したら失敗にする
-    private static func waitProcessed(_ done: DispatchSemaphore, pipeline: LandmarkPipeline, frame: Int) throws {
+    /// deadline はそのフレームの結果の期限（handleFileFrame が返した値．重いフレームは長い）
+    private static func waitProcessed(_ done: DispatchSemaphore, pipeline: LandmarkPipeline, frame: Int,
+                                      deadline: TimeInterval) throws {
         // サイドカーの期限（LandmarkerClient が止まったサイドカーを終了させる）より少しだけ長く待つ
         // 期限はスリープ中に進まない時計（systemUptime）で測る（スリープから戻った直後に期限切れにしない）
-        let limit = UptimeDeadline(seconds: LandmarkPipeline.fileFrameDeadline + 5)
+        let limit = UptimeDeadline(seconds: deadline + 5)
         while done.wait(timeout: .now() + 0.25) == .timedOut {
             if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(frame) }
             if limit.isExpired() { throw ImportError.timeout(frame) }

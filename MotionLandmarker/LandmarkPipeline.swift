@@ -101,6 +101,10 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private var previousBySlot: [Int: LandmarkFrame] = [:]
     /// 人物タイルの数 → 表示のマスの縦横比（画面側が映像エリアの大きさから計算して渡す．無ければ既定値）
     private var tileAspects: [Int: CGFloat] = [:]
+    /// 最後にサイドカーへ送った画像の大きさ（変わるとサイドカーは検出器を作り直すので，次の 1 フレームは重い）
+    private var lastSentSize: (width: Int, height: Int)?
+    /// 次のフレームが重い（モードの切り替え・検出器の作り直しの直後）か
+    private var expectHeavyFrame = true
 
     init(client: LandmarkerClient) {
         self.client = client
@@ -144,11 +148,19 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// 動画ファイルの 1 フレームの結果を待つ期限（秒）。深度推定を毎フレーム同期で行うと CPU では数秒かかる
     static let fileFrameDeadline: TimeInterval = 30
 
+    /// フレームの結果の期限（秒）。重いフレーム（モードの切り替え・検出器の作り直し・入力サイズの変化の直後の 1 フレーム）は
+    /// heavyFrameDeadline まで延ばす
+    static func frameDeadline(fromFile: Bool, heavy: Bool) -> TimeInterval {
+        let base = fromFile ? fileFrameDeadline : LandmarkerClient.frameDeadline
+        return heavy ? max(base, LandmarkerClient.heavyFrameDeadline) : base
+    }
+
     /// サイドカーへ圧縮しない画像（BMP）を送るか：動画ファイルのフレームと，深度推定を使うとき
     static func sendsLossless(fromFile: Bool, depthOn: Bool) -> Bool { fromFile || depthOn }
 
-    /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。送れなければ false
-    func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int) -> Bool {
+    /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。
+    /// 送れたら結果の期限（秒．frameDeadline），送れなければ nil
+    func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int) -> TimeInterval? {
         submit(pb, originalMs: ms, fromFile: true)
     }
 
@@ -158,17 +170,20 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// それまでに受け取った結果の処理（queue に積んだもの）が終わるのを待つ
     func drain() { queue.sync {} }
 
+    /// 送れたら結果の期限（秒），送れなければ nil
     @discardableResult
-    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> Bool {
-        guard client.isReady, !client.isBusy else { return false }
+    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> TimeInterval? {
+        guard client.isReady, !client.isBusy else { return nil }
         // 動画ファイルのフレームと，深度推定を使うときは，画素を平均して縮小し，圧縮しない（BMP）で送る（Python 版は元の画像を
         // INTER_AREA で縮小して圧縮せずに使う）。Depth Pro 2 の焦点距離の推定（最初のフレームで 1 度だけ）が入力の画質に敏感で，
         // 粗い縮小と JPEG の圧縮で距離が Python 版より大きく出ていた。1 人モードの Holistic も入力の差で Python 版と違う人を
         // 選ぶことがあった。カメラ映像（深度推定なし）は従来どおり JPEG
         let lossless = Self.sendsLossless(fromFile: fromFile, depthOn: queue.sync { depthConfig.on })
         guard let image = FrameEncoder.cgImage(from: pb),
-              let jpeg = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return false }
-        let wire: Int = queue.sync {
+              let jpeg = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return nil }
+        let size = (width: Self.inferenceWidth, height: FrameEncoder.scaledHeight(image, width: Self.inferenceWidth))
+        let (wire, heavy): (Int, Bool) = queue.sync {
+            let heavy = expectHeavyFrame || lastSentSize.map { $0 != size } ?? true
             var w = originalMs + wireOffset
             if w <= lastWire {
                 wireOffset = lastWire + 1 - originalMs
@@ -179,10 +194,15 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             if pending.count > 4 {
                 for k in pending.keys.sorted().dropLast(4) { pending[k] = nil }
             }
-            return w
+            return (w, heavy)
         }
-        return client.send(jpeg: jpeg, timestampMs: wire,
-                           deadline: fromFile ? Self.fileFrameDeadline : LandmarkerClient.frameDeadline)
+        let deadline = Self.frameDeadline(fromFile: fromFile, heavy: heavy)
+        guard client.send(jpeg: jpeg, timestampMs: wire, deadline: deadline) else { return nil }
+        queue.sync {
+            lastSentSize = size
+            expectHeavyFrame = false
+        }
+        return deadline
     }
 
     private func handleResult(_ result: LandmarkFrame) {
@@ -303,6 +323,7 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         // ここで速度の基準と人物番号を捨てても取りこぼしは無い
         queue.async { [self] in
             guard mode == 1 || mode == 2 else { return }
+            expectHeavyFrame = true     // 新しい検出器の最初のフレームは重い（YOLO の初回の推論など）
             previousFrame = nil
             personMode = mode
             resetPeople()
@@ -498,9 +519,14 @@ nonisolated enum FrameEncoder {
         encode(image, width: width, type: .jpeg, quality: quality, interpolation: .low)
     }
 
+    /// 幅 width に縮小したときの高さ
+    static func scaledHeight(_ image: CGImage, width: Int) -> Int {
+        max(1, image.height * width / max(1, image.width))
+    }
+
     private static func encode(_ image: CGImage, width: Int, type: UTType, quality: Double?,
                                interpolation: CGInterpolationQuality) -> Data? {
-        let height = max(1, image.height * width / max(1, image.width))
+        let height = scaledHeight(image, width: width)
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }

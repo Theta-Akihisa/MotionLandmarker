@@ -257,6 +257,12 @@ nonisolated enum SelfCheck {
         check(m1 == 5 && m2 == s1 && !ControlReplyOrder.isCurrent(reply: m2, latest: 5)
               && !ControlReplyOrder.isCurrent(reply: m2, latest: 0),
               "作り直し：応答はモードの切り替えと順に照合され，画面のモードの要求への応答にならない")
+        // フレームの期限：重いフレーム（モードの切り替え・作り直し・入力サイズの変化の直後）だけ長くする
+        check(LandmarkPipeline.frameDeadline(fromFile: false, heavy: false) == LandmarkerClient.frameDeadline
+              && LandmarkPipeline.frameDeadline(fromFile: true, heavy: false) == LandmarkPipeline.fileFrameDeadline
+              && LandmarkPipeline.frameDeadline(fromFile: false, heavy: true) == 60
+              && LandmarkPipeline.frameDeadline(fromFile: true, heavy: true) == 60,
+              "期限：重いフレームだけ 60 秒（カメラ 10 秒・動画 30 秒）")
         // 期限はスリープ中に進まない時計（systemUptime）の値で測る
         let deadline = UptimeDeadline(seconds: 35, now: 1000)
         check(deadline.end == 1035 && !deadline.isExpired(now: 1035) && deadline.isExpired(now: 1035.01),

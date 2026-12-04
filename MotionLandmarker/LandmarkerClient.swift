@@ -243,6 +243,9 @@ nonisolated struct ControlReplyOrder: Sendable {
 nonisolated final class LandmarkerClient: @unchecked Sendable {
     /// フレームの応答の既定の期限（秒）
     static let frameDeadline: TimeInterval = 10
+    /// 重いフレーム（モードの切り替え・検出器の作り直し・入力サイズの変化の直後の 1 フレーム．YOLO の初回の推論と
+    /// 人物ごとの Holistic の作成が重なり，複数人では数秒〜十数秒かかる）の期限（秒）
+    static let heavyFrameDeadline: TimeInterval = 60
     /// モードの切り替え（モデルの読み込み．初回は YOLO の重みのダウンロード）の期限（秒）
     static let modeDeadline: TimeInterval = 600
     /// 深度推定の設定の期限（秒）。同期の設定は重みの読み込み（初回はダウンロード）を待つので長い

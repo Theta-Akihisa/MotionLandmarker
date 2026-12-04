@@ -63,7 +63,7 @@ MODELS = {
     "holistic_landmarker.task": MODEL_BASE + "holistic_landmarker/holistic_landmarker/float16/latest/holistic_landmarker.task",
 }
 # YOLO の重み（yolo11n.pt）は ultralytics が同じ場所へ自動でダウンロードする
-# 複数人モードで検出する最大人数（画面中央に近い順に残す）
+# 複数人モードで検出する最大人数（YOLO の信頼度の高い順に残し，出力は画面中央に近い順．Python 版と同じ）
 MAX_PEOPLE = 5
 
 MODE_SINGLE = 1
@@ -298,8 +298,10 @@ class MultiDetector:
         # YOLO の追跡（person クラスのみ）。BGR 入力を想定しているので変換する．
         # MPS は深度推定のスレッドと同時に使えないので，GPU から結果を取り出すまでロックの中で行う
         with D.gpu_lock(self.device):
+            # 検出数は信頼度の高い順に最大 MAX_PEOPLE 人まで（Python 版 detectors.MultiDetector と同じ）．Holistic をかける
+            # （人物ごとに作る）のもこの人数までにする（人が多い映像で最初のフレームが重くなりすぎないように）
             res = self.yolo.track(rgb[:, :, ::-1], persist=True, classes=[0], conf=self.MIN_CONF,
-                                  device=self.device, verbose=False, imgsz=640)[0]
+                                  device=self.device, verbose=False, imgsz=640, max_det=MAX_PEOPLE)[0]
             has_boxes = res.boxes is not None and len(res.boxes) > 0
             boxes = res.boxes.xyxy.cpu().numpy() if has_boxes else None
             # 追跡 ID が付かなかったフレームは None（番号でごまかすと別人の ID と衝突するため）
