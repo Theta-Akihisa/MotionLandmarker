@@ -122,8 +122,10 @@ class _JsonArrayWriter:
     def close(self):
         if self._f.closed:
             return
-        self._f.write("\n]" if self._count else "[]")
-        self._f.close()
+        try:
+            self._f.write("\n]" if self._count else "[]")
+        finally:
+            self._f.close()     # 書けなくても（ディスクが一杯など）ファイルは閉じる
 
     def abandon(self):
         """書きかけのファイルを閉じて消す."""

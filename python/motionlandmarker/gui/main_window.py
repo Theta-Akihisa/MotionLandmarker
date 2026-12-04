@@ -238,6 +238,7 @@ class Playback:
         ok, frame = self._read()
         if not ok:
             self.pause()
+            self.on_tick()      # 再生ボタンの表示（⏸ → ▶）を戻す
             return
         self.index = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
         self.on_frame(None if self.variant == "hidden" else frame)
@@ -747,7 +748,8 @@ class MainWindow(QMainWindow):
     def _show_result(self, res):
         if self.closing:
             return
-        self.frame_seen = True
+        if not self.importing:
+            self.frame_seen = True      # 録画を始められるのはカメラの実フレームが届いてから（動画の処理のフレームは数えない）
         self.history_dirty = True
         if self.playback.url is None:
             self.video.set_tiles(res.image, res.tiles, res.overlay, res.depth_view)
@@ -922,6 +924,12 @@ class MainWindow(QMainWindow):
             self.msg_label.setText("カメラの映像が届いてから録画を始めてください")
             return
         stem = "live_" + datetime.now().strftime("%Y%m%d_%H%M%S")
+        # 同じ秒に録画し直したとき前の録画を上書きしないように
+        n = 2
+        base = stem
+        while (self.output_root / "video_overlay" / f"{stem}_overlay.mp4").exists():
+            stem = f"{base}_{n}"
+            n += 1
         try:
             # mp4 は固定フレームレートでしか書けないため，実測の推論レートを使う（正確な時刻は CSV の timestamp_ms）
             fps = len(self.inference_times) / 2.0
@@ -950,7 +958,8 @@ class MainWindow(QMainWindow):
             # 録画を始められなかった・途中で止めた（その理由を空で上書きしない）
             self._show_recording_failure()
         else:
-            self.msg_label.setText("")
+            # 予約だけで 1 フレームも届かなかった（カメラが止まっているなど）．録れたと誤解しないように知らせる
+            self.msg_label.setText("記録したフレームがありません（カメラの映像が届いていません）")
         self._refresh_buttons()
 
     def _show_recording_failure(self):
@@ -968,15 +977,27 @@ class MainWindow(QMainWindow):
         self.btn_choose.setEnabled(not busy)
         # 動画の処理中はこのボタンが「中止」になる．モードの切り替え中は処理を始められない（切り替えの後のモードで処理するため）
         self.btn_import.setEnabled(self.importing or (self.worker_ready and not busy and not self.switching_mode))
-        self.btn_outdir.setEnabled(not self.recording and not self.saving_recording)
+        # 動画の処理中も変えない（処理は開始時の保存先へ書き出すので，完了の表示と食い違う）
+        self.btn_outdir.setEnabled(not busy)
         self.person_combo.setEnabled(not busy and not self.switching_mode)
         self.btn_playrec.setText("⏹\nLive" if self.playback.url is not None else "▶\nPlay")
 
     def _refresh_last_recording(self):
-        d = self.output_root / "video_overlay"
-        files = sorted(d.glob("*.mp4"), key=lambda p: p.stat().st_mtime) if d.is_dir() else []
-        self.last_overlay = files[-1] if files else None
-        self._refresh_buttons()
+        # 調べられないファイル（リンク切れ，調べている間に消えたなど）は候補から外す（起動時に落ちないように）
+        def mtime(p: Path) -> float | None:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return None
+
+        try:
+            d = self.output_root / "video_overlay"
+            stamped = [(t, p) for p in (d.glob("*.mp4") if d.is_dir() else []) if (t := mtime(p)) is not None]
+            self.last_overlay = max(stamped)[1] if stamped else None
+        except OSError:
+            self.last_overlay = None
+        finally:
+            self._refresh_buttons()
 
     # ---------------------------------------------------------------- playback
     def _toggle_playback(self):

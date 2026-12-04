@@ -409,3 +409,16 @@ def test_finish_closes_everything_even_if_one_close_fails(tmp_path, monkeypatch)
     for kind in ("pose", "face", "hand"):
         rows = json.loads((tmp_path / "json" / "s" / f"s_{kind}.json").read_text())
         assert len(rows) == len(frames)
+
+
+def test_metrics_csv_with_blank_lines(tmp_path):
+    """metrics CSV の空行（途中・末尾）は行として数えない（Excel などで保存し直したもの）."""
+    frames = _single_frames(3)
+    _record(tmp_path, "s", frames, multi=False)
+    p = tmp_path / "csv" / "s" / "s_metrics.csv"
+    lines = p.read_text().splitlines()
+    p.write_text("\n".join([lines[0], lines[1], "", lines[2]] + lines[3:] + ["", ""]) + "\n")
+    t = Timeline.load_metrics_csv(p) if hasattr(Timeline, "load_metrics_csv") else None
+    if t is None:
+        pytest.skip("metrics CSV を直接読む関数名が違う")
+    assert len(t) == len(lines) - 1

@@ -1,6 +1,8 @@
 """画面の部品（offscreen．カメラを開かず，モデルを読まず，ユーザーの設定を使わない）."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PySide6.QtCore import QPoint
@@ -346,3 +348,32 @@ def test_huge_size_setting_does_not_crash(make_window, key):
     """手で書き換えた極端な値（2^31 以上）でも起動できる（範囲に丸める）."""
     w = make_window({key: "99999999999"})
     assert w.isVisible()
+
+
+def test_broken_symlink_in_output_does_not_crash(make_window, settings_ini, tmp_path):
+    """保存先の video_overlay にリンク切れの mp4 があっても起動でき，最後の録画の候補から外す."""
+    from PySide6.QtCore import QSettings
+    root = QSettings(settings_ini, QSettings.Format.IniFormat).value("outputRoot")
+    d = Path(root) / "video_overlay"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "gone_overlay.mp4").symlink_to(tmp_path / "missing.mp4")
+    w = make_window()
+    assert w.isVisible() and w.last_overlay is None
+
+
+def test_stop_without_frames_tells_nothing_was_recorded(window, qapp):
+    """フレームが届かないまま Record → Stop したら，何も保存していないことを知らせる."""
+    w = window
+    w._on_recording_stopped(None, "")
+    assert "記録したフレームがありません" in w.msg_label.text()
+
+
+def test_output_folder_locked_while_importing(window):
+    """動画の処理中は保存先を変えられない（処理は開始時の保存先へ書き出す）."""
+    w = window
+    w.importing = True
+    w._refresh_buttons()
+    assert not w.btn_outdir.isEnabled()
+    w.importing = False
+    w._refresh_buttons()
+    assert w.btn_outdir.isEnabled()

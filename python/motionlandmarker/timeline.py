@@ -71,6 +71,8 @@ class Timeline:
             for row in reader:
                 if bad is not None:
                     raise bad       # 読めない行が最後の行でなかった（途中が壊れている）
+                if not row:
+                    continue        # 空行（csv.reader は [] を返す）は行として数えない
                 if len(row) != len(header):
                     # 列数の合わない行も，最後の行（落ちた録画の書きかけ）だけは捨て，途中にあれば失敗にする
                     bad = ValueError(f"metrics CSV の列数が合いません（{len(row)} / {len(header)}）")
@@ -254,8 +256,8 @@ class PeopleTrack:
         try:
             # 1 フレームずつ読んで必要な値だけ numpy にする（ファイル全体を Python の dict にすると何倍ものメモリを使う）
             return cls.from_rows(iter_json_array(path), w / h if w > 0 and h > 0 else 16 / 9)
-        except (OSError, ValueError):
-            return None
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return None     # 壊れている・形が違う（手で作ったファイルなど）なら従来の表示に戻す
 
     @staticmethod
     def path_for_video(video: Path) -> Path | None:
