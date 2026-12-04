@@ -425,3 +425,31 @@ def test_camera_switch_resets_depth_focal(window):
     assert calls == []
     w._on_camera_selected(1)
     assert calls == [1]
+
+
+def _write_video(path: Path, size: tuple[int, int], frames: int = 5):
+    import cv2
+    path.parent.mkdir(parents=True, exist_ok=True)
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, size)
+    for _ in range(frames):
+        vw.write(np.full((size[1], size[0], 3), 90, np.uint8))
+    vw.release()
+    assert path.exists()
+
+
+@pytest.mark.parametrize("name", ["clip_overlay.mp4", "holiday_raw.mp4"])
+def test_playback_of_non_recording_with_variant_like_name(window, qapp, tmp_path, name):
+    """録画の配置でない動画（名前の末尾が _overlay / _raw）は，その動画そのものを再生する
+    （別の動画（../video_overlay/clip_overlay.mp4 など）を開かない．無くても開ける）."""
+    w = window
+    url = tmp_path / "clips" / name
+    _write_video(url, (160, 120))
+    _write_video(tmp_path / "video_overlay" / "clip_overlay.mp4", (320, 180))     # 取り違えるとこちらを開く
+    w._start_playback(url)
+    try:
+        assert w.playback.url == url and w.playback.file == url
+        assert w.playback.size == (160, 120)
+        assert w.playback.timeline is None
+    finally:
+        w._stop_playback()
+        pump(qapp, 0.05)

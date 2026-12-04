@@ -16,11 +16,13 @@ VARIANT_SUFFIXES = ("_overlay", "_raw", "_skeleton")
 
 
 def recording_parts(video: Path) -> tuple[str, Path, str] | None:
-    """動画 URL から (stem, 出力ルート, 種類) を取り出す．録画の配置でなければ None."""
+    """動画 URL から (stem, 出力ルート, 種類) を取り出す．録画の配置（{root}/video_{種類}/{stem}_{種類}.mp4）で
+    なければ None（名前の末尾が _overlay などでも，録画の配置でない動画はその動画そのものとして扱う）."""
     name = video.stem
     for suf in VARIANT_SUFFIXES:
-        if name.endswith(suf):
-            return name[: -len(suf)], video.parent.parent, suf[1:]
+        kind = suf[1:]
+        if name.endswith(suf) and video.suffix == ".mp4" and video.parent.name == f"video_{kind}":
+            return name[: -len(suf)], video.parent.parent, kind
     return None
 
 

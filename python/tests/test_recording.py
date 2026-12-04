@@ -438,3 +438,19 @@ def test_depth_track_non_finite(tmp_path):
     track = DepthTrack.load_for_video(r.overlay_url)
     assert track.at(0) == (2.0, None) and track.at(1) == (None, 0.4) and track.at(2) == (None, None)
     assert track.at(3) == (None, 0.5)
+
+
+def test_recording_parts_needs_recording_layout(tmp_path):
+    """名前の末尾が _overlay / _raw / _skeleton でも，video_{種類} のフォルダの中の .mp4 でなければ録画として扱わない."""
+    assert recording_parts(tmp_path / "video_overlay" / "s_overlay.mp4") == ("s", tmp_path, "overlay")
+    assert recording_parts(tmp_path / "video_skeleton" / "s_skeleton.mp4") == ("s", tmp_path, "skeleton")
+    assert recording_parts(tmp_path / "clips" / "clip_overlay.mp4") is None
+    assert recording_parts(tmp_path / "holiday_raw.mp4") is None
+    assert recording_parts(tmp_path / "video_raw" / "s_overlay.mp4") is None       # 種類とフォルダが合わない
+    assert recording_parts(tmp_path / "video_overlay" / "s_overlay.mov") is None   # 録画は .mp4 だけ
+    # 録画の配置でない動画には波形・人物・深度のデータを探さない
+    _record(tmp_path, "clip", _single_frames(), multi=False, depth_on=True)
+    other = tmp_path / "clips" / "clip_overlay.mp4"
+    assert Timeline.load_for_video(other) is None
+    assert PeopleTrack.path_for_video(other) is None
+    assert DepthTrack.load_for_video(other) is None
