@@ -42,6 +42,9 @@ Protocol (binary stdin / text stdout):
   モードの検出器を作れなかったとき（yolo11n.pt を取得できないなど）は元のモードのまま {"mode": 元, "error": 理由} を返す．
   1 フレームの処理に失敗したときも必ず 1 行返す：{"t": ts, 空の人物（複数人モードは "people": [] も）, "error": 理由}．
   失敗が MAX_CONSECUTIVE_ERRORS フレーム続いたら終了する（終了コード 1）．
+  検出に使う画像の幅か高さが MAX_DETECTION_SIDE 以上（幅 640 にすると極端に縦長になる画像）は MediaPipe が扱えない
+  （OpenCV の remap の assertion でプロセスが落ちる）ので，検出も深度推定もせずに空の結果と "error" を返す
+  （続けて失敗した数には数えない．そういう動画でも終了しない）．
   出力は必ず有限の数値だけの JSON にする（NaN・無限大を含むランドマークの部位は未検出 [] にする）．
 
 1人モードは Holistic Landmarker．複数人モードは YOLO（yolo11n）で人物の枠を検出・追跡し，
@@ -81,6 +84,8 @@ RESET_CONTROL = 3
 
 # 検出（Holistic / YOLO）に渡す画像の幅（Python 版 pipeline.INFERENCE_WIDTH と同じ）．これより狭い画像は拡大する
 INFERENCE_WIDTH = 640
+# MediaPipe（内部の OpenCV の remap）が扱える画像の幅・高さの上限（SHRT_MAX = 32767 未満．32767 で落ちる）
+MAX_DETECTION_SIDE = 32767
 
 # 深度推定の制御メッセージ（16 + ビット．bit0: 使う，bit1: 同期，bit2: 1 人モードの塗りつぶし，bit3: 深度の画像）
 DEPTH_CONTROL = 16
@@ -727,7 +732,18 @@ def serve(stdin, out, depth) -> int:
                 line = dumps({"t": ts, **empty_person()})
             else:
                 # 検出は幅 INFERENCE_WIDTH 以上の画像で，深度推定は受け取った画像（元の大きさ）で行う
-                rgb = cv2.cvtColor(detection_image(bgr), cv2.COLOR_BGR2RGB)
+                det = detection_image(bgr)
+                if max(det.shape[:2]) >= MAX_DETECTION_SIDE:
+                    # MediaPipe が扱えない大きさ（落ちる）．検出器は作り直さず，空の結果を返す（失敗の数には数えない）
+                    reason = f"画像が大きすぎて検出できません（検出に使う画像 {det.shape[1]}×{det.shape[0]}）"
+                    print(f"フレーム {ts}:", reason, file=sys.stderr, flush=True)
+                    empty = {"t": ts, **empty_person(), "error": reason}
+                    if mode == MODE_MULTI:
+                        empty["people"] = []
+                    out.write(dumps(empty) + "\n")
+                    out.flush()
+                    continue
+                rgb = cv2.cvtColor(det, cv2.COLOR_BGR2RGB)
                 if last_shape is not None and rgb.shape[:2] != last_shape:
                     print(f"input size changed {last_shape} -> {rgb.shape[:2]}; recreating detector",
                           file=sys.stderr, flush=True)
