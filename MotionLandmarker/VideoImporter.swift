@@ -103,62 +103,71 @@ nonisolated enum VideoImporter {
         // YCbCr の出力のフレームを BGRA のフレームの時刻に合わせる（一度ずれても読み進めて戻す）
         var aligner = PresentationAligner<CVPixelBuffer>()
         var bgraFallbackFrames = 0
+        /// 最後に送ったフレームの時刻（YCbCr なしで開き直したとき，そこまでのフレームを飛ばす）
+        var lastSentPTS: CMTime?
+        var resumeAfter: CMTime?
         do {
-            var first = opened.output.copyNextSampleBuffer()
-            if first == nil, opened.yuvOutput != nil, opened.reader.status == .failed {
-                // YCbCr の出力を足した状態で最初のフレームから読み出せなければ，YCbCr なしで開き直す
-                opened.reader.cancelReading()
-                opened = try openReader(asset: asset, track: track, yuvFormat: nil)
-                first = opened.output.copyNextSampleBuffer()
-            }
-            let (reader, output, yuvOutput) = (opened.reader, opened.output, opened.yuvOutput)
-            while let sb = first ?? output.copyNextSampleBuffer() {
-                first = nil
-                if isCancelled() { break }
-                guard let sourcePB = CMSampleBufferGetImageBuffer(sb) else { continue }
-                let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
-                let ms = Int((pts.seconds * 1000).rounded())
-                // 同じ時刻の YCbCr のフレーム（無ければ BGRA から作る）
-                let yuvPB = yuvOutput.flatMap { o in
-                    aligner.take(pts) {
-                        while let y = o.copyNextSampleBuffer() {
-                            if let ypb = CMSampleBufferGetImageBuffer(y) { return (CMSampleBufferGetPresentationTimeStamp(y), ypb) }
+            reading: while true {
+                let (reader, output, yuvOutput) = (opened.reader, opened.output, opened.yuvOutput)
+                while let sb = output.copyNextSampleBuffer() {
+                    if isCancelled() { break reading }
+                    guard let sourcePB = CMSampleBufferGetImageBuffer(sb) else { continue }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                    // 時刻の無いサンプル（壊れた動画）は飛ばす（時刻から ms を作れない）
+                    guard pts.isNumeric else { continue }
+                    if let resumeAfter, pts <= resumeAfter { continue }   // 開き直す前に送ったフレーム
+                    if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
+                    let ms = Int((pts.seconds * 1000).rounded())
+                    // 同じ時刻の YCbCr のフレーム（無ければ BGRA から作る）
+                    let yuvPB = yuvOutput.flatMap { o in
+                        aligner.take(pts) {
+                            while let y = o.copyNextSampleBuffer() {
+                                let ypts = CMSampleBufferGetPresentationTimeStamp(y)
+                                if ypts.isNumeric, let ypb = CMSampleBufferGetImageBuffer(y) { return (ypts, ypb) }
+                            }
+                            return nil
                         }
-                        return nil
                     }
-                }
-                // 書き出す動画・表示の画像を表示の向きに回す（回さない動画はそのまま）
-                guard let pb = rotation.rotated(sourcePB) else { continue }
-                let width = LandmarkPipeline.fileInferenceWidth(sourceWidth: CVPixelBufferGetWidth(pb))
-                let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width, rotation: rotation) }
-                if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
-                guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
-                // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
-                // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
-                // （画像の変換に失敗したなど）飛ばす
-                var deadline: TimeInterval?
-                for attempt in 0..<sendAttempts {
-                    guard pipeline.waitUntilIdle(isCancelled: isCancelled) else { break }
-                    deadline = pipeline.handleFileFrame(pb, ms, payload: payload)
-                    if deadline != nil { break }
-                    if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
-                    if attempt + 1 < sendAttempts { usleep(20_000) }
-                }
-                if isCancelled() { break }
-                guard let deadline else { continue }
-                sent += 1
-                try waitProcessed(done, pipeline: pipeline, frame: sent, deadline: deadline)
-                if !recorderStarted {
-                    // 録画サイズは最初のフレームから決まる（カメラと同じ流れ）。先頭フレームは記録に含めない
-                    do { try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: multiPerson) } catch {
-                        throw ImportError.recorder(error)
+                    // 書き出す動画・表示の画像を表示の向きに回す（回さない動画はそのまま）
+                    guard let pb = rotation.rotated(sourcePB) else { continue }
+                    let width = LandmarkPipeline.fileInferenceWidth(sourceWidth: CVPixelBufferGetWidth(pb))
+                    let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width, rotation: rotation) }
+                    if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
+                    guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
+                    // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
+                    // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
+                    // （画像の変換に失敗したなど）飛ばす
+                    var deadline: TimeInterval?
+                    for attempt in 0..<sendAttempts {
+                        guard pipeline.waitUntilIdle(isCancelled: isCancelled) else { break }
+                        deadline = pipeline.handleFileFrame(pb, ms, payload: payload)
+                        if deadline != nil { break }
+                        if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
+                        if attempt + 1 < sendAttempts { usleep(20_000) }
                     }
-                    recorderStarted = true
+                    if isCancelled() { break reading }
+                    guard let deadline else { continue }
+                    sent += 1
+                    lastSentPTS = pts
+                    try waitProcessed(done, pipeline: pipeline, frame: sent, deadline: deadline)
+                    if !recorderStarted {
+                        // 録画サイズは最初のフレームから決まる（カメラと同じ流れ）。先頭フレームは記録に含めない
+                        do { try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: multiPerson) } catch {
+                            throw ImportError.recorder(error)
+                        }
+                        recorderStarted = true
+                    }
+                    progress(sent, max(total, sent))
                 }
-                progress(sent, max(total, sent))
+                if isCancelled() || reader.status != .failed { break reading }
+                // YCbCr の出力を足した状態で読み出せなくなった（最初のフレームか，最初の BGRA のフレームを送った直後）なら，
+                // YCbCr なしで開き直し，送ったフレームの後から続ける（推論用の画像は BGRA から作る）
+                guard reopensWithoutYUV(sent: sent, hasYUV: yuvOutput != nil) else { throw ImportError.readFailed(reader.error) }
+                reader.cancelReading()
+                opened = try openReader(asset: asset, track: track, yuvFormat: nil)
+                aligner = PresentationAligner()
+                resumeAfter = lastSentPTS
             }
-            if !isCancelled(), reader.status == .failed { throw ImportError.readFailed(reader.error) }
             guard sent > 0 else { throw ImportError.noFrames }
         } catch {
             // 失敗しても必ず録画を閉じる（閉じないとレコーダーが付いたまま残り，カメラの映像が書き足され続ける）
@@ -174,6 +183,11 @@ nonisolated enum VideoImporter {
                       skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote,
                       bgraFallbackFrames: bgraFallbackFrames, trackInfoNote: info.note)
     }
+
+    /// 読み出しに失敗したときに YCbCr の出力なしで開き直すか：YCbCr の出力を足していて，送ったフレームが
+    /// 0 か 1（最初の BGRA のフレームの読み出しの後で YCbCr の出力が失敗した）のときだけ。それより後で失敗したら
+    /// 開き直さない（推論用の画像の色が途中で変わるため．読み出しの失敗にする）
+    static func reopensWithoutYUV(sent: Int, hasYUV: Bool) -> Bool { hasYUV && sent <= 1 }
 
     private struct OpenedReader {
         let reader: AVAssetReader

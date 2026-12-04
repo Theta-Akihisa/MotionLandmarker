@@ -418,6 +418,9 @@ nonisolated enum SelfCheck {
             if viaRotation == nil || viaRotation?.data != direct?.data || viaRotation?.width != size.width { rotationOK = false }
         }
         check(rotationOK, "推論用の画像・書き出す画像：回転の向き（vImage）と，元の大きさで回してから縮小すること")
+        check(VideoImporter.reopensWithoutYUV(sent: 0, hasYUV: true) && VideoImporter.reopensWithoutYUV(sent: 1, hasYUV: true)
+              && !VideoImporter.reopensWithoutYUV(sent: 2, hasYUV: true) && !VideoImporter.reopensWithoutYUV(sent: 0, hasYUV: false),
+              "動画の読み出し：YCbCr の出力が最初のフレームの頃に失敗したら YCbCr なしで開き直す（その後の失敗や YCbCr なしでは開き直さない）")
         let taps = InferenceImage.areaTaps(source: 1542, destination: 640)
         check(taps.count == 640 && taps.allSatisfy { abs($0.reduce(0) { $0 + $1.weight } - 1) < 1e-5 }
               && taps.first?.first?.index == 0 && taps.last?.last?.index == 1541,
