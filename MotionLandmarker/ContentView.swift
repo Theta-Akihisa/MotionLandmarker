@@ -349,9 +349,12 @@ struct ContentView: View {
                     CameraControlButton(
                         icon: state.isImporting ? "xmark.circle" : "square.and.arrow.down",
                         label: state.isImporting ? "中止" : "動画を処理…",
-                        tint: state.isImporting ? .red : ((state.isReady && !state.isRecording) ? .primary : .secondary)
+                        tint: state.isImporting ? .red
+                            : ((state.isReady && !state.isRecording && !state.isInstallingDepth) ? .primary : .secondary)
                     ) { state.isImporting ? state.cancelImport() : state.importVideo() }
-                    .disabled(!state.isReady || state.isRecording)
+                    // 深度推定の依存関係を入れている最中は始められない（importVideo も始めない）ので押せなくする。
+                    // 処理中（「中止」）は押せるまま
+                    .disabled(!state.isReady || state.isRecording || (state.isInstallingDepth && !state.isImporting))
                     .help("動画ファイルを読み込んでランドマークを抽出し，CSV / JSON / 動画3種を生成して再生する")
 
                     CameraControlButton(icon: "folder", label: "Reveal", tint: .primary) { state.revealOutput() }

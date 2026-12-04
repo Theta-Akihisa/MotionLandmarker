@@ -394,7 +394,12 @@ final class AppState {
     /// 処理スレッドから読むため，メインアクタ外でも安全なフラグにする
     @ObservationIgnored private let importCancel = CancelFlag()
 
+    /// 再生の世代（setUpPlayback のたびに進める）。非同期の更新（再生状態・長さ・波形・人物・再生位置）は，
+    /// 始めたときの世代が今の世代のときだけ反映する（同じ録画を開き直したとき・別の録画に替えたときに古い更新で上書きしない）
+    @ObservationIgnored private var playbackGeneration = PlaybackGeneration()
+
     private func setUpPlayback() {
+        let generation = playbackGeneration.next()
         // 再生中はカメラのキャプチャを止めて負荷を下げる。Live に戻すと再開する
         if playbackURL != nil { camera.stop() } else if !isImporting { camera.resume() }
         if let player, let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -426,10 +431,14 @@ final class AppState {
         isPlaying = false
         statusObservation = p.observe(\.timeControlStatus, options: [.initial, .new]) { p, _ in
             let playing = p.timeControlStatus == .playing
-            Task { @MainActor in self.isPlaying = playing }
+            Task { @MainActor in
+                guard self.playbackGeneration.isCurrent(generation) else { return }
+                self.isPlaying = playing
+            }
         }
         Task {
-            if let d = try? await p.currentItem?.asset.load(.duration), d.seconds.isFinite {
+            if let d = try? await p.currentItem?.asset.load(.duration), d.seconds.isFinite,
+               self.playbackGeneration.isCurrent(generation) {
                 self.playbackDuration = d.seconds
             }
         }
@@ -446,13 +455,15 @@ final class AppState {
             let t = PlaybackTimeline.load(forVideo: url)
             let depth = DepthTrack.load(forVideo: url)   // 1 人モードで深度推定を使った録画だけ
             await MainActor.run {
-                if self.playbackURL == url { self.playbackTimeline = t; self.playbackDepth = depth }
+                guard self.playbackGeneration.isCurrent(generation), self.playbackURL == url else { return }
+                self.playbackTimeline = t
+                self.playbackDepth = depth
             }
             // 複数人モードの録画なら人物ごとの枠と指標も読む（people.json は大きいことがあるので別スレッドで）。
             // 人物ごとの指標と重ね合わせは動画の縦横比で正規化する
             let people = PeopleTrack.load(forVideo: url, aspect: aspect)
             await MainActor.run {
-                guard self.playbackURL == url, let people else { return }
+                guard self.playbackGeneration.isCurrent(generation), self.playbackURL == url, let people else { return }
                 if !people.slots.contains(self.selectedPerson), let first = people.slots.first {
                     self.selectedPerson = first
                 }
@@ -461,7 +472,10 @@ final class AppState {
             }
         }
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { time in
-            Task { @MainActor in self.playbackSeconds = time.seconds.isFinite ? time.seconds : 0 }
+            Task { @MainActor in
+                guard self.playbackGeneration.isCurrent(generation) else { return }
+                self.playbackSeconds = time.seconds.isFinite ? time.seconds : 0
+            }
         }
         p.play()
     }
@@ -1020,6 +1034,16 @@ final class AppState {
     }
     /// 動画の処理が終わったら呼ぶ（アプリの終了を待たせているとき）
     @ObservationIgnored private var afterImport: (@MainActor () -> Void)?
+}
+
+/// 再生の世代番号（setUpPlayback のたびに進め，非同期の更新は始めたときの番号が今の番号のときだけ反映する）
+nonisolated struct PlaybackGeneration: Sendable {
+    private(set) var current = 0
+    mutating func next() -> Int {
+        current += 1
+        return current
+    }
+    func isCurrent(_ generation: Int) -> Bool { generation == current }
 }
 
 /// スレッド間で共有する中止フラグ

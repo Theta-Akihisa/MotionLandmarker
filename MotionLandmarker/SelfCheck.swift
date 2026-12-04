@@ -188,6 +188,11 @@ nonisolated enum SelfCheck {
             check(PeopleTrack.parse(data) == nil, "番号の無い古い people.json はタイル表示しない（nil）")
         }
         checkPeopleLines(newRows, check)
+        // 再生の世代：開き直したら前の世代の非同期の更新は反映しない
+        var generation = PlaybackGeneration()
+        let g1 = generation.next()
+        let g2 = generation.next()
+        check(g1 != g2 && !generation.isCurrent(g1) && generation.isCurrent(g2), "再生：前の世代の非同期の更新は反映しない")
         // 録画の書き出し：番号と枠があるときだけ slot / bbox を書く
         var frame = LandmarkFrame.empty(timestampMs: 0)
         frame.pose = (0..<LandmarkFrame.poseCount).map { _ in Landmark(x: 0.5, y: 0.5, z: 0) }
