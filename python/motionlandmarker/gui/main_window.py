@@ -301,6 +301,10 @@ class MainWindow(QMainWindow):
         self.recording_failure: tuple[str, object] | None = None
         self.closing = False
         self.importing = False
+        # カメラ：今 Camera で開いているもの（の id．一覧から消えたら None）と，再生中・動画の処理中に選ばれて
+        # まだ開いていないもの（ライブに戻ったときに開く）
+        self._opened_camera_id = None
+        self._wanted_camera = None
         self.switching_mode = False
         self.worker_ready = False
         self.frame_seen = False          # カメラの実フレームを 1 枚以上処理したか（録画サイズが決まる）
@@ -650,22 +654,53 @@ class MainWindow(QMainWindow):
         self.camera_combo.blockSignals(False)
         self._devices = devices
         if devices:
+            if self._opened_camera_id not in [d.id() for d in devices]:
+                self._opened_camera_id = None   # 開いていたカメラが外された（挿し直したら同じ id でも開き直す）
             self._on_camera_selected(self.camera_combo.currentIndex())
         else:
-            self.video.message = "カメラが見つかりません"
-            self.video.update()
+            self._opened_camera_id = None
+            self._wanted_camera = None
+            if not self._camera_paused():       # 再生中・動画の処理中の表示は上書きしない（ライブに戻ったときに出す）
+                self.video.message = "カメラが見つかりません"
+                self.video.update()
+
+    def _camera_paused(self) -> bool:
+        """再生中・動画の処理中はカメラを止めている（カメラを選んでも開かず，ライブに戻ったときに開く）."""
+        return self.playback.url is not None or self.importing
 
     def _on_camera_selected(self, index: int):
+        """カメラを選んだ（一覧の変化（videoInputsChanged）でも呼ばれる）．開いているカメラと同じなら開き直さない
+        （録画中に作り直したり，止めてあるカメラを動かしたりしないように）．再生中・動画の処理中は選んだものを覚えるだけ."""
         if index < 0 or index >= len(getattr(self, "_devices", [])):
             return
         d = self._devices[index]
         if getattr(self, "_selected_camera_id", None) not in (None, d.id()):
             self.wt.worker.pipeline.reset_depth_focal()     # 画角の違うカメラでは焦点距離も違う
         self._selected_camera_id = d.id()
+        if self._camera_paused():
+            self._wanted_camera = None if d.id() == self._opened_camera_id else d
+            return
+        if d.id() == self._opened_camera_id:
+            return
+        self._open_camera(d)
+
+    def _open_camera(self, d):
+        self._wanted_camera = None
+        self._opened_camera_id = d.id()
         self.camera.select(d)
         self.video.badge_bl = d.description()
         self.video.message = None
         self.video.update()
+
+    def _resume_camera(self):
+        """ライブに戻る（再生・動画の処理の後）．止めている間に別のカメラが選ばれていればそれを開く."""
+        if self._wanted_camera is not None:
+            self._open_camera(self._wanted_camera)
+        elif not getattr(self, "_devices", []):
+            self.video.message = "カメラが見つかりません"
+            self.video.update()
+        else:
+            self.camera.resume()
 
     def _on_camera_error(self, msg: str):
         self.video.message = f"カメラのエラー: {msg}\n別のカメラを選ぶか，Windows の設定 > プライバシーとセキュリティ > カメラ でデスクトップアプリの許可を確認してください"
@@ -1082,7 +1117,7 @@ class MainWindow(QMainWindow):
         self.video.set_bgr(None)
         self.graph_panel.set_mouse_enabled(False)
         if not self.importing:
-            self.camera.resume()
+            self._resume_camera()
         self._refresh_buttons()
 
     def _on_playback_frame(self, bgr):
@@ -1216,7 +1251,7 @@ class MainWindow(QMainWindow):
         self.video.badge_tl = None
         if recorder is None:
             self.msg_label.setText(f"動画の処理に失敗: {error}")
-            self.camera.resume()
+            self._resume_camera()
             self._refresh_last_recording()
             return
         self.msg_label.setText(f"{recorder.stem} を処理しました（{recorder.frame_count} フレーム）→ {self.output_root}")

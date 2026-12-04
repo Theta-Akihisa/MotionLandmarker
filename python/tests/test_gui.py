@@ -427,6 +427,96 @@ def test_camera_switch_resets_depth_focal(window):
     assert calls == [1]
 
 
+class _Dev:
+    def __init__(self, i): self._i = i
+    def id(self): return self._i
+    def description(self): return f"cam{self._i!r}"
+
+
+class _FakeCamera:
+    """Camera の偽物（select / resume / stop を記録する．本物のカメラは開かない）."""
+
+    def __init__(self):
+        self.log = []
+
+    def select(self, d):
+        self.log.append(("select", d.id()))
+
+    def resume(self):
+        self.log.append(("resume",))
+
+    def stop(self):
+        self.log.append(("stop",))
+
+
+def _with_devices(monkeypatch, w, devices):
+    import motionlandmarker.gui.main_window as mw
+    monkeypatch.setattr(mw.Camera, "devices", staticmethod(lambda: list(devices)))
+    w._refresh_cameras()
+
+
+def test_device_list_change_does_not_reopen_same_camera(window, monkeypatch):
+    """カメラの一覧が変わっても（別のカメラの抜き差し），選んでいるカメラが同じなら開き直さない（録画中に作り直さない）．
+    選んでいたカメラが外されて同じ id で挿し直されたら開き直す."""
+    w = window
+    cam = _FakeCamera()
+    monkeypatch.setattr(w, "camera", cam)
+    a, b = _Dev(b"a"), _Dev(b"b")
+    _with_devices(monkeypatch, w, [a])
+    assert cam.log == [("select", b"a")]
+    w.recording = True
+    _with_devices(monkeypatch, w, [a, b])
+    _with_devices(monkeypatch, w, [b, a])
+    assert cam.log == [("select", b"a")] and w.camera_combo.currentData() == b"a"
+    w.recording = False
+    _with_devices(monkeypatch, w, [])
+    assert w.video.message == "カメラが見つかりません"
+    _with_devices(monkeypatch, w, [a])
+    assert cam.log == [("select", b"a"), ("select", b"a")]
+    _with_devices(monkeypatch, w, [b])                  # 開いていたカメラが外され，別のカメラだけになった
+    assert cam.log[-1] == ("select", b"b")
+    _with_devices(monkeypatch, w, [])
+
+
+@pytest.mark.parametrize("busy", ["playback", "import"])
+def test_camera_not_started_while_playing_or_importing(window, monkeypatch, busy):
+    """再生中・動画の処理中はカメラの一覧が変わっても・別のカメラを選んでもカメラを動かさず，表示も変えない．
+    選んだカメラはライブに戻ったときに開く（同じカメラのままなら止めたものを動かすだけ）."""
+    w = window
+    cam = _FakeCamera()
+    monkeypatch.setattr(w, "camera", cam)
+    monkeypatch.setattr(w.wt.worker.pipeline, "reset_depth_focal", lambda: None)
+    a, b = _Dev(b"a"), _Dev(b"b")
+    _with_devices(monkeypatch, w, [a])
+    cam.log.clear()
+    if busy == "playback":
+        monkeypatch.setattr(w.playback, "url", Path("/tmp/x_overlay.mp4"))
+    else:
+        w.importing = True
+    w.video.message = "映像は非表示（波形のみ再生中）"
+    w.video.badge_bl = "cam(a)"
+    _with_devices(monkeypatch, w, [a, b])               # 一覧が変わっただけ
+    assert cam.log == [] and w.video.message == "映像は非表示（波形のみ再生中）"
+    w.camera_combo.setCurrentIndex(1)                   # 別のカメラを選んだ
+    _with_devices(monkeypatch, w, [])                   # 全部外された
+    _with_devices(monkeypatch, w, [a, b])
+    w.camera_combo.setCurrentIndex(1)
+    assert cam.log == [] and w.video.message == "映像は非表示（波形のみ再生中）" and w.video.badge_bl == "cam(a)"
+    if busy == "playback":
+        monkeypatch.setattr(w.playback, "url", None)
+        w._resume_camera()
+    else:
+        w._on_import_finished(None, "失敗")
+    assert cam.log == [("select", b"b")] and w.video.badge_bl == _Dev(b"b").description()
+    # 同じカメラのままなら，止めていたものを動かすだけ（作り直さない）
+    cam.log.clear()
+    w.importing = True
+    _with_devices(monkeypatch, w, [b, a])
+    w._on_import_finished(None, "失敗")
+    assert cam.log == [("resume",)]
+    _with_devices(monkeypatch, w, [])
+
+
 def _write_video(path: Path, size: tuple[int, int], frames: int = 5):
     import cv2
     path.parent.mkdir(parents=True, exist_ok=True)
