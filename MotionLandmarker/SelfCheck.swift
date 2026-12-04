@@ -243,6 +243,20 @@ nonisolated enum SelfCheck {
         order.didSend(4)
         order.cancel(4)             // 送れなかった要求は取り消す
         check(order.reply() == 3 && order.reply() == nil, "応答：送れなかった要求は数えない")
+        // 検出器の作り直し：制御メッセージの値はモード（1 / 2）・深度推定（16〜31）と重ならない。要求の番号は負の数で，
+        // 画面のモードの切り替えの番号（0 以上）への応答として採用されない
+        let reset = LandmarkerClient.resetDetectorControl
+        check(reset == 3 && ![1, 2].contains(reset) && !(16...31).contains(reset), "作り直し：制御メッセージの値は 3")
+        var resetSeq = ResetSeq()
+        let s1 = resetSeq.next(), s2 = resetSeq.next()
+        check(s1 == -1 && s2 == -2, "作り直し：要求の番号は負の数で毎回変わる")
+        var mixed = ControlReplyOrder()
+        mixed.didSend(5)
+        mixed.didSend(s1)
+        let m1 = mixed.reply(), m2 = mixed.reply()
+        check(m1 == 5 && m2 == s1 && !ControlReplyOrder.isCurrent(reply: m2, latest: 5)
+              && !ControlReplyOrder.isCurrent(reply: m2, latest: 0),
+              "作り直し：応答はモードの切り替えと順に照合され，画面のモードの要求への応答にならない")
         // 期限はスリープ中に進まない時計（systemUptime）の値で測る
         let deadline = UptimeDeadline(seconds: 35, now: 1000)
         check(deadline.end == 1035 && !deadline.isExpired(now: 1035) && deadline.isExpired(now: 1035.01),

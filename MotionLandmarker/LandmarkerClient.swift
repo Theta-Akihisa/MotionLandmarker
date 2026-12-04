@@ -4,7 +4,7 @@
 //
 //  Python (uv) で動く MediaPipe Holistic サイドカーの起動と通信。
 //  stdin: [uint32 BE len][uint64 BE timestamp_ms][画像（JPEG．深度推定を使うときは BMP．cv2.imdecode で読む）]
-//         len = 0 は制御メッセージ（timestamp の値：1 / 2 はモード，16〜31 は深度推定の設定．DepthConfig）
+//         len = 0 は制御メッセージ（timestamp の値：1 / 2 はモード，3 は検出器の作り直し，16〜31 は深度推定の設定．DepthConfig）
 //  stdout: 1 行 1 JSON（制御メッセージには必ず 1 行で応答する：{"mode": n} / {"depth": {...}}）
 //
 
@@ -248,8 +248,10 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     /// 深度推定の設定の期限（秒）。同期の設定は重みの読み込み（初回はダウンロード）を待つので長い
     static let depthDeadline: TimeInterval = 120
     static let depthSyncDeadline: TimeInterval = 900
+    /// 検出器の作り直しの制御メッセージの値（応答は {"mode": 今のモード}．3 を知らない古いサイドカーも同じ応答を返す）
+    static let resetDetectorControl = 3
 
-    private enum RequestKind { case frame, mode, depth }
+    private enum RequestKind { case frame, mode, reset, depth }
     private struct InFlight {
         let kind: RequestKind
         let timestampMs: Int
@@ -406,6 +408,7 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
         switch f.kind {
         case .frame: what = "フレーム（\(f.timestampMs) ms）の推論"
         case .mode: what = "モードの切り替え"
+        case .reset: what = "検出器の作り直し"
         case .depth: what = "深度推定の設定"
         }
         stderrData.append(Data("\n[MotionLandmarker] \(what)が期限までに応答しないので，推論プロセスを終了します\n".utf8))
@@ -460,6 +463,10 @@ nonisolated final class LandmarkerClient: @unchecked Sendable {
     /// 応答（{"mode": n}）が来るまで busy にして，フレームの送信を止める。
     @discardableResult
     func sendControl(mode: Int) -> Bool { sendControl(.mode, value: mode, deadline: Self.modeDeadline) }
+
+    /// 検出器の作り直しを送る（動画の処理の前後）。応答（{"mode": n}）が来るまで busy
+    @discardableResult
+    func sendResetDetector() -> Bool { sendControl(.reset, value: Self.resetDetectorControl, deadline: Self.modeDeadline) }
 
     /// 深度推定の設定を送る。応答（{"depth": {...}}）が来るまで busy（同期の設定では重みの読み込みを待つ）
     @discardableResult

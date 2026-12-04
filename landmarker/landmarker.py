@@ -10,7 +10,10 @@ Protocol (binary stdin / text stdout):
                           応答は {"depth": {"on": bool, "state": ..., "error": str | null, ...}}（depth_status 参照）．
                           使えない（ML_DEPTH=off，depth_pro_2 が無い，重みの読み込みに失敗）ときは "on": false と理由を返す．
                           同期して推定する設定では，重みの読み込み（初回はダウンロード）が終わってから応答する
-             それ以外の値は無視し，今のモードを {"mode": n} で返す（古い版と同じ）
+             3          : 検出器の作り直し（動画の処理の前後．今のモードの検出器を作り直し，追跡・人物番号・覚えている距離と
+                          肩幅を捨てる．Python 版 pipeline.reset_tracking と同じ）．応答は {"mode": 今のモード}
+                          （作り直せなければ元の検出器のまま {"mode": n, "error": 理由}）
+             それ以外の値は無視し，今のモードを {"mode": n} で返す（古い版と同じ．3 を知らない古い版もこの応答になる）
   stdout : one JSON object per line
            {"t": timestamp_ms,
             "pose": [[x,y,z,vis]*33] | [], "pose_world": [[x,y,z]*33] | [],
@@ -65,6 +68,8 @@ MAX_PEOPLE = 5
 
 MODE_SINGLE = 1
 MODE_MULTI = 2
+# 制御メッセージ：検出器の作り直し（応答は {"mode": 今のモード}）
+RESET_CONTROL = 3
 
 # 深度推定の制御メッセージ（16 + ビット．bit0: 使う，bit1: 同期，bit2: 1 人モードの塗りつぶし，bit3: 深度の画像）
 DEPTH_CONTROL = 16
@@ -581,6 +586,22 @@ def serve(stdin, out, depth) -> int:
                     detector.clear_geometry()   # 深度推定をやめたら，覚えている距離と肩幅を捨てる
                 print(f"depth -> {r['depth']}", file=sys.stderr, flush=True)
                 reply(r)
+                continue
+            if int(ts) == RESET_CONTROL:
+                # 制御メッセージ：検出器の作り直し（動画の処理の前後）．Holistic（VIDEO モード）の前フレームの状態，YOLO の追跡，
+                # 覚えている距離と肩幅（geometry）を持ち込まない．作れてから古い方を閉じる（作れなければ古い方のまま）
+                error = None
+                try:
+                    new_detector = create_detector(mode)
+                except Exception as e:
+                    error = error_text(e)
+                    print("検出器を作り直せません（元の検出器のまま）:", error, file=sys.stderr, flush=True)
+                else:
+                    detector.close()
+                    detector = new_detector
+                    last_shape = None
+                    print("detector reset", file=sys.stderr, flush=True)
+                reply({"mode": mode} if error is None else {"mode": mode, "error": error})
                 continue
             # 制御メッセージ：モード切り替え．新しい検出器を作れてから古い方を閉じる（作れなければ元のモードのまま）
             new_mode = int(ts)

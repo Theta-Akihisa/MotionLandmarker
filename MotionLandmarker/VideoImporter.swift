@@ -59,6 +59,9 @@ nonisolated enum VideoImporter {
         reader.startReading()
 
         let stem = videoURL.deletingPathExtension().lastPathComponent
+        // ライブで使った検出器（Holistic の前フレームの状態・YOLO の追跡・覚えている距離）を持ち込まないよう，処理の前に
+        // サイドカーの検出器を作り直す（Python 版 importer の reset_tracking と同じ）。応答で人物番号も振り直す
+        pipeline.resetDetectorAndWait(isCancelled: isCancelled)
         // 深度推定を使う設定なら，カメラ映像のように間引かず毎フレームその場で推定させる（Python 版 importer と同じ）。
         // 重みの読み込み（初回はダウンロード）を待つ（中止・サイドカーの終了で諦める）。使えなければ深度なしで続け，理由を結果に残す
         let depth = pipeline.currentDepthConfig
@@ -70,6 +73,9 @@ nonisolated enum VideoImporter {
             if status?.isOn != true { depthNote = status?.error ?? "深度推定の準備が応答しません" }
         }
         defer { if depth.on { pipeline.setDepth(depth) } }   // カメラ映像用の設定に戻す
+        // 処理の後も作り直す（動画の追跡・人物番号をカメラ映像に持ち込まない）。録画を閉じた後に走る。
+        // 中止・アプリの終了のときは応答を待たない（作り直しは送られる）
+        defer { pipeline.resetDetectorAndWait(isCancelled: isCancelled) }
         // 処理の直前に送ったカメラのフレームの結果を流し切ってから待ち始める（onProcessed はファイルのフレームでだけ呼ばれる）。
         // 中止したら待たない（中止した深度推定の同期の設定の応答（重みの読み込み）を待ち続けないように．下のループで抜ける）
         _ = pipeline.waitUntilIdle(isCancelled: isCancelled)

@@ -61,6 +61,9 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private let callbacks = OSAllocatedUnfairLock(initialState: Callbacks())
     /// モードの切り替えの要求の通し番号（送った順）。サイドカーは送った順に応答する
     private let modeReplies = OSAllocatedUnfairLock(initialState: ControlReplyOrder())
+    /// 検出器の作り直しの応答を待つ側（動画の処理）と，作り直しの要求の通し番号（ResetSeq）
+    private let resetWaiter = OSAllocatedUnfairLock<ResetWaiter?>(initialState: nil)
+    private let resetSeqs = OSAllocatedUnfairLock(initialState: ResetSeq())
 
     private let queue = DispatchQueue(label: "landmark.pipeline")
     /// 制御メッセージ（モード・深度推定）を 1 つずつ順に送るためのキュー。前の応答を待ってから次を送る
@@ -284,6 +287,14 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     private func handleModeReply(_ mode: Int, error: String?) {
         let seq = modeReplies.withLock { $0.reply() }
+        // 検出器の作り直しへの応答なら，待っている側（動画の処理）に知らせる（人物番号などは下で捨てる）
+        if let seq, let waiter = resetWaiter.withLock({ w -> ResetWaiter? in
+            guard let current = w, current.seq == seq else { return nil }
+            w = nil
+            return current
+        }) {
+            waiter.reply(error: error)
+        }
         // サイドカーの今のモードに合わせる（切り替えられなかったときは元のモードが返る）。応答までフレームは送らないので，
         // ここで速度の基準と人物番号を捨てても取りこぼしは無い
         queue.async { [self] in
@@ -293,6 +304,33 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             resetPeople()
         }
         onModeReply?(seq, mode, error)
+    }
+
+    /// サイドカーの検出器を作り直す（動画の処理の前後．Python 版 importer の reset_tracking と同じ）。
+    /// 推論が空くのを待って送り，応答を待つ。応答でパイプラインの速度の基準と人物番号も捨てる（handleModeReply）。
+    /// 中止（isCancelled）・サイドカーの終了・timeout で待つのはやめる（送るのはやめない．後から作り直される）。
+    /// 応答が来たら true（作り直せなかった理由は error）
+    @discardableResult
+    func resetDetectorAndWait(timeout: TimeInterval = LandmarkerClient.modeDeadline + 5,
+                              isCancelled: () -> Bool) -> (replied: Bool, error: String?) {
+        let seq = resetSeqs.withLock { $0.next() }
+        let waiter = ResetWaiter(seq: seq)
+        resetWaiter.withLock { $0 = waiter }
+        controlQueue.async { [self] in
+            let sent = sendControlWhenIdle {
+                modeReplies.withLock { $0.didSend(seq) }
+                if client.sendResetDetector() { return true }
+                modeReplies.withLock { $0.cancel(seq) }
+                return false
+            }
+            if !sent { waiter.giveUp() }
+        }
+        let limit = UptimeDeadline(seconds: timeout)
+        while !waiter.wait(0.2) {
+            if isCancelled() || !client.isRunning || limit.isExpired() { break }
+        }
+        resetWaiter.withLock { if $0 === waiter { $0 = nil } }
+        return waiter.result
     }
 
     /// 深度推定の設定（画面のチェック）をサイドカーへ送る。応答は onDepthStatus で通知される
@@ -379,6 +417,37 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         }
         return true
     }
+}
+
+/// 検出器の作り直しの要求の通し番号。画面のモードの切り替えの番号（0 以上）と重ならないよう負の数にする
+/// （応答はモードの切り替えと同じ {"mode": n} で，同じ ControlReplyOrder で照合するため．画面側は自分の番号の応答だけを採用する）
+nonisolated struct ResetSeq: Sendable {
+    private var last = 0
+    mutating func next() -> Int {
+        last -= 1
+        return last
+    }
+}
+
+/// 検出器の作り直しの応答を待つ側
+nonisolated private final class ResetWaiter: @unchecked Sendable {
+    let seq: Int
+    private let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var value: (replied: Bool, error: String?) = (false, nil)
+
+    init(seq: Int) { self.seq = seq }
+    /// 応答が来た
+    func reply(error: String?) { lock.lock(); value = (true, error); lock.unlock(); done.signal() }
+    /// 送れなかった（サイドカーが終了した）
+    func giveUp() { done.signal() }
+    /// seconds 秒まで待つ（応答が来たか送れなかったら true）
+    func wait(_ seconds: TimeInterval) -> Bool {
+        guard done.wait(timeout: .now() + seconds) == .success else { return false }
+        done.signal()
+        return true
+    }
+    var result: (replied: Bool, error: String?) { lock.lock(); defer { lock.unlock() }; return value }
 }
 
 nonisolated private final class DepthStatusBox: @unchecked Sendable {
