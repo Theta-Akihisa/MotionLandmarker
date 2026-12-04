@@ -242,14 +242,105 @@ nonisolated struct PeopleTrack: Sendable {
         let root = url.deletingLastPathComponent().deletingLastPathComponent()
         let jsonURL = root.appendingPathComponent("json").appendingPathComponent(stem)
             .appendingPathComponent("\(stem)_people.json")
-        guard let data = try? Data(contentsOf: jsonURL) else { return nil }
-        return parse(data, aspect: aspect)
+        return load(jsonURL: jsonURL, aspect: aspect)
+    }
+
+    /// people.json を読む。逐次書き出し（JSONArrayFileWriter：1 行に 1 要素）のファイルは行ごとに読んで解析し，
+    /// ファイル全体と全フレームの辞書をメモリに持たない（長い複数人の録画で数 GB になっていた）。
+    /// 1 行 1 要素になっていないファイル（以前のまとめ書き・Python 版の indent 付き）は従来どおり全体を読む
+    static func load(jsonURL: URL, aspect: Double = 16.0 / 9.0) -> PeopleTrack? {
+        switch parseLines(jsonURL, aspect: aspect) {
+        case .parsed(let track): return track
+        case .unreadable: return nil
+        case .notLineFormat:
+            guard let data = try? Data(contentsOf: jsonURL) else { return nil }
+            return parse(data, aspect: aspect)
+        }
+    }
+
+    enum LineParse {
+        case parsed(PeopleTrack?)
+        /// 1 行 1 要素の形ではない（全体を読み直す）
+        case notLineFormat
+        case unreadable
+    }
+
+    /// 1 行 1 要素（"[" の行，要素の行（末尾に "," ．最後の要素には無い），"]" の行．要素が無ければ "[]" の 1 行）として読む
+    static func parseLines(_ url: URL, aspect: Double = 16.0 / 9.0) -> LineParse {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .unreadable }
+        defer { try? handle.close() }
+        var builder = Builder(aspect: aspect)
+        var buffer = Data()
+        var lineNo = 0
+        var closed = false
+        var eof = false
+        // 1 行を処理する（形が違えば false）
+        func take(_ raw: Data) -> Bool {
+            defer { lineNo += 1 }
+            var line = raw
+            while let last = line.last, last == UInt8(ascii: "\r") || last == UInt8(ascii: " ") { line.removeLast() }
+            if lineNo == 0 {
+                if line == Data("[]".utf8) { closed = true; return true }   // 要素の無い配列
+                return line == Data("[".utf8)
+            }
+            if closed { return line.isEmpty }
+            if line == Data("]".utf8) { closed = true; return true }
+            if line.last == UInt8(ascii: ",") { line.removeLast() }
+            guard line.first == UInt8(ascii: "{"), line.last == UInt8(ascii: "}") else { return false }
+            return autoreleasepool {
+                guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return false }
+                builder.add(row)
+                return true
+            }
+        }
+        while !eof {
+            // 末尾では空のデータか nil が返る
+            let chunk: Data
+            do { chunk = try handle.read(upToCount: 1 << 20) ?? Data() } catch { return .unreadable }
+            if chunk.isEmpty {
+                eof = true
+                if !buffer.isEmpty {
+                    guard take(buffer) else { return .notLineFormat }
+                    buffer.removeAll()
+                }
+                break
+            }
+            buffer.append(chunk)
+            var start = buffer.startIndex
+            while let nl = buffer[start...].firstIndex(of: UInt8(ascii: "\n")) {
+                guard take(buffer.subdata(in: start..<nl)) else { return .notLineFormat }
+                start = buffer.index(after: nl)
+            }
+            buffer = buffer.subdata(in: start..<buffer.endIndex)
+        }
+        // "]" で閉じていない（書きかけ）・空のファイルは全体の読み込みに任せる（読めなければ nil）
+        guard closed else { return .notLineFormat }
+        return .parsed(builder.finish())
     }
 
     /// people.json の中身を解析する。ランドマークは指標の計算と，正規化した骨格（重ね合わせ用）にだけ使う
     static func parse(_ data: Data, aspect: Double = 16.0 / 9.0) -> PeopleTrack? {
         guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-        func points(_ v: Any?) -> [Landmark] {
+        var builder = Builder(aspect: aspect)
+        for row in rows { builder.add(row) }
+        return builder.finish()
+    }
+
+    /// people.json の要素（1 フレーム）を順に受け取り，必要な値（枠・指標・正規化した骨格・距離）だけを溜める
+    struct Builder {
+        let aspect: Double
+        private var timestamps: [Int] = []
+        private var boxes: [[PersonBox]] = []
+        private var values: [Int: [MetricKind: [Float?]]] = [:]
+        private var previous: [Int: LandmarkFrame] = [:]
+        private var hold = PersonHold()
+        private var hasBoxes = false
+        private var normalized: [[Int: NormPerson]] = []
+        private var distances: [[Int: Double]] = []
+
+        init(aspect: Double) { self.aspect = aspect }
+
+        private static func points(_ v: Any?) -> [Landmark] {
             guard let arr = v as? [[String: Any]] else { return [] }
             return arr.map { d in
                 Landmark(x: (d["x"] as? NSNumber)?.doubleValue ?? 0, y: (d["y"] as? NSNumber)?.doubleValue ?? 0,
@@ -257,15 +348,9 @@ nonisolated struct PeopleTrack: Sendable {
                          visibility: (d["visibility"] as? NSNumber)?.doubleValue ?? 1)
             }
         }
-        var timestamps: [Int] = []
-        var boxes: [[PersonBox]] = []
-        var values: [Int: [MetricKind: [Float?]]] = [:]
-        var previous: [Int: LandmarkFrame] = [:]
-        var hold = PersonHold()
-        var hasBoxes = false
-        var normalized: [[Int: NormPerson]] = []
-        var distances: [[Int: Double]] = []
-        for (i, row) in rows.enumerated() {
+
+        mutating func add(_ row: [String: Any]) {
+            let i = timestamps.count
             let ts = (row["timestamp_ms"] as? NSNumber)?.intValue ?? (timestamps.last ?? 0)
             timestamps.append(ts)
             var present: [(slot: Int, bbox: CGRect)] = []
@@ -278,11 +363,11 @@ nonisolated struct PeopleTrack: Sendable {
                 hasBoxes = true
                 present.append((slot, bbox))
                 var f = LandmarkFrame.empty(timestampMs: ts)
-                f.pose = points(person["pose"])
-                f.poseWorld = points(person["world"])   // 無い古い録画は空（画像座標で代用）
-                f.face = points(person["face"])
-                f.leftHand = points(person["left"])
-                f.rightHand = points(person["right"])
+                f.pose = Self.points(person["pose"])
+                f.poseWorld = Self.points(person["world"])   // 無い古い録画は空（画像座標で代用）
+                f.face = Self.points(person["face"])
+                f.leftHand = Self.points(person["left"])
+                f.rightHand = Self.points(person["right"])
                 f.slot = slot
                 dists[slot] = LandmarkFrame.parseNumber(person["distance_m"])
                 if let n = PoseNormalizer.normalize(f, aspect: aspect) { norms[slot] = n.compacted() }
@@ -306,10 +391,13 @@ nonisolated struct PeopleTrack: Sendable {
             normalized.append(norms)
             distances.append(dists)
         }
-        guard hasBoxes else { return nil }
-        let timelines = values.mapValues { PlaybackTimeline(timestamps: timestamps, values: $0) }
-        return PeopleTrack(timestamps: timestamps, boxes: boxes, timelines: timelines,
-                           normalized: normalized, aspect: aspect, distances: distances)
+
+        func finish() -> PeopleTrack? {
+            guard hasBoxes else { return nil }
+            let timelines = values.mapValues { PlaybackTimeline(timestamps: timestamps, values: $0) }
+            return PeopleTrack(timestamps: timestamps, boxes: boxes, timelines: timelines,
+                               normalized: normalized, aspect: aspect, distances: distances)
+        }
     }
 
     /// 動画の再生位置（秒）に対応するフレームの番号。動画の 0 秒は先頭フレームの timestamp_ms

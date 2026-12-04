@@ -187,6 +187,7 @@ nonisolated enum SelfCheck {
         if let data = try? JSONSerialization.data(withJSONObject: oldRows) {
             check(PeopleTrack.parse(data) == nil, "番号の無い古い people.json はタイル表示しない（nil）")
         }
+        checkPeopleLines(newRows, check)
         // 録画の書き出し：番号と枠があるときだけ slot / bbox を書く
         var frame = LandmarkFrame.empty(timestampMs: 0)
         frame.pose = (0..<LandmarkFrame.poseCount).map { _ in Landmark(x: 0.5, y: 0.5, z: 0) }
@@ -308,6 +309,55 @@ nonisolated enum SelfCheck {
         let syncReply = DepthStatus(json: ["on": true, "sync": true, "state": "ready"])
         check(syncReply?.sync == true && DepthStatus(json: ["on": false, "error": "x"])?.sync == nil,
               "深度：応答の sync を読む（無ければ nil）")
+    }
+
+    /// people.json の行ごとの読み込み（PeopleTrack.parseLines）が，全体の読み込み（parse）と同じ結果になるか。
+    /// 1 行 1 要素になっていないファイル（まとめ書き・字下げ付き）は全体の読み込みに戻るか
+    private static func checkPeopleLines(_ rows: [[String: Any]], _ check: (Bool, String) -> Void) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("ml_people_selftest_\(getpid())")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        func same(_ a: PeopleTrack?, _ b: PeopleTrack?) -> Bool {
+            guard let a, let b else { return a == nil && b == nil }
+            return a.timestamps == b.timestamps && a.boxes == b.boxes && a.distances == b.distances && a.slots == b.slots
+                && a.aspect == b.aspect
+                && a.timelines.allSatisfy { slot, t in
+                    MetricKind.allCases.allSatisfy { t.values[$0] == b.timelines[slot]?.values[$0] }
+                }
+                && a.normalized.count == b.normalized.count
+                && zip(a.normalized, b.normalized).allSatisfy { x, y in
+                    x.keys.sorted() == y.keys.sorted()
+                        && x.allSatisfy { k, v in v.pose == y[k]?.pose && v.face == y[k]?.face }
+                }
+        }
+        let streamed = dir.appendingPathComponent("streamed_people.json")
+        let pretty = dir.appendingPathComponent("pretty_people.json")
+        guard let w = try? JSONArrayFileWriter(url: streamed) else { check(false, "people.json：逐次書き出しを開けない"); return }
+        for r in rows { w.append(r) }
+        try? w.close()
+        try? LandmarkJSON.write(rows, to: pretty)
+        let whole = (try? Data(contentsOf: streamed)).flatMap { PeopleTrack.parse($0, aspect: 1.5) }
+        if case .parsed(let lines) = PeopleTrack.parseLines(streamed, aspect: 1.5) {
+            check(whole != nil && same(lines, whole), "people.json：1 行ずつ読んでも全体を読むのと同じ結果")
+        } else {
+            check(false, "people.json：逐次書き出しのファイルを 1 行ずつ読めない")
+        }
+        var fellBack = false
+        if case .notLineFormat = PeopleTrack.parseLines(pretty) { fellBack = true }
+        check(fellBack && same(PeopleTrack.load(jsonURL: pretty, aspect: 1.5), whole),
+              "people.json：まとめ書き（字下げ付き）は全体の読み込みに戻る（同じ結果）")
+        let empty = dir.appendingPathComponent("empty_people.json")
+        if let e = try? JSONArrayFileWriter(url: empty) { try? e.close() }
+        var emptyParsed = false
+        if case .parsed(nil) = PeopleTrack.parseLines(empty) { emptyParsed = true }
+        check(emptyParsed && PeopleTrack.load(jsonURL: empty) == nil, "people.json：空の配列は nil（全体の読み込みと同じ）")
+        // 書きかけ（"]" が無い）：全体の読み込みに任せる（JSON として読めないので nil）
+        let partial = dir.appendingPathComponent("partial_people.json")
+        if let data = try? Data(contentsOf: streamed) {
+            try? data.prefix(while: { $0 != UInt8(ascii: "]") }).write(to: partial)
+        }
+        check(PeopleTrack.load(jsonURL: partial) == nil, "people.json：書きかけのファイルは読まない（nil．従来と同じ）")
     }
 
     /// 逐次書き出しの JSON（JSONArrayFileWriter）が，以前のまとめ書き（LandmarkJSON.write）と同じ内容になるか
