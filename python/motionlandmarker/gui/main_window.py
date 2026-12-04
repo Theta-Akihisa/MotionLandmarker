@@ -712,7 +712,7 @@ class MainWindow(QMainWindow):
         if self.playback.url is not None or self.importing:
             return
         w = self.wt.worker
-        if not self.worker_ready or w.busy.is_set():
+        if not self.worker_ready or w.busy.is_set() or w.task_running.is_set():
             return
         w.busy.set()
         self._submit.emit(bgr, ms)

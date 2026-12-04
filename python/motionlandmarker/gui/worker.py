@@ -27,7 +27,11 @@ class Worker(QObject):
     def __init__(self):
         super().__init__()
         self.pipeline = Pipeline(MODE_SINGLE)
+        # 処理を待っているカメラのフレームがある（GUI が送る前に立て，ワーカーが process の終わりに下ろす）
         self.busy = threading.Event()
+        # モードの切り替え・動画の処理の最中（GUI はこの間カメラのフレームを送らない）．busy とは分ける
+        # （busy を下ろすと，キューで待っているフレームの分まで下ろしてしまい，待つフレームが 2 枚になる）
+        self.task_running = threading.Event()
         # 動画の処理の中止の印．立てるのは GUI（中止・終了），下ろすのも GUI（処理を始める直前）．
         # ワーカーは下ろさない（処理を始める前に立てられた中止を消してしまわないように）
         self.cancel_import = threading.Event()
@@ -72,7 +76,7 @@ class Worker(QObject):
         ダウンロードの失敗など）元のモードに戻し，戻したモードと理由を mode_failed で知らせる."""
         if self.closing.is_set():
             return
-        self.busy.set()
+        self.task_running.set()
         old = self.pipeline.mode
         try:
             self.pipeline.set_mode(mode)
@@ -89,13 +93,13 @@ class Worker(QObject):
                 msg += f"（元のモードにも戻せません: {e2}）"
             self.mode_failed.emit(self.pipeline.mode, msg)
         finally:
-            self.busy.clear()
+            self.task_running.clear()
 
     @Slot(str, str, bool)
     def run_import(self, video: str, output_root: str, multi: bool):
         if self.closing.is_set():
             return      # 閉じた後（ファイルを選んだ直後に閉じた）．処理も書き出しもしない
-        self.busy.set()
+        self.task_running.set()
         self.display_pending.clear()
         try:
             r = import_video(Path(video), Path(output_root), self.pipeline, multi,
@@ -106,7 +110,7 @@ class Worker(QObject):
         except Exception as e:
             self.import_finished.emit(None, str(e))
         finally:
-            self.busy.clear()
+            self.task_running.clear()
 
     @Slot()
     def stop_recording(self):

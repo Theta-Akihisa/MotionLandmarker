@@ -189,3 +189,45 @@ def test_import_stops_and_closes_recording_on_too_tall_frame(fake_detectors, tmp
     assert cap.isOpened() and int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 4     # 先頭フレームは記録に含めない
     cap.release()
     pipe.close()
+
+
+def test_mode_switch_and_import_keep_busy_of_queued_frame(qapp, fake_detectors, monkeypatch, tmp_path):
+    """モードの切り替え・動画の処理は busy を触らない（キューで待っているフレームの busy を下ろさない）．
+    その最中は task_running を立て，GUI はカメラのフレームを送らない."""
+    import motionlandmarker.gui.worker as wk
+    w = wk.Worker()
+    w.warm_up()
+    seen = []
+    orig = w.pipeline.set_mode
+    w.pipeline.set_mode = lambda m: (seen.append(w.task_running.is_set()), orig(m))
+    w.busy.set()                    # GUI が次のフレームを送った（キューで待っている）
+    w.set_mode(MODE_SINGLE)
+    w.set_mode(MODE_MULTI)          # 検出器を作り直す（prepare を通る）
+    assert seen == [True, True] and w.busy.is_set() and not w.task_running.is_set()
+
+    def fake_import(*a, **k):
+        seen.append(w.task_running.is_set())
+        raise RuntimeError("読めません")
+    monkeypatch.setattr(wk, "import_video", fake_import)
+    w.run_import(str(tmp_path / "x.mp4"), str(tmp_path), False)
+    assert seen[-1] is True and w.busy.is_set() and not w.task_running.is_set()
+    w.process(_camera(), 0)         # 待っていたフレームの処理が終わって下ろす
+    assert not w.busy.is_set()
+    w.pipeline.close()
+
+
+def test_camera_frame_not_sent_while_worker_task_running(window):
+    """モードの切り替え・動画の処理の最中（task_running）はカメラのフレームを送らない."""
+    w = window
+    sent = []
+    w._submit.disconnect()
+    w._submit.connect(lambda bgr, ms: sent.append(ms))
+    w.wt.worker.task_running.set()
+    try:
+        w._on_camera_frame(_camera(), 0)
+        assert sent == [] and not w.wt.worker.busy.is_set()
+    finally:
+        w.wt.worker.task_running.clear()
+    w._on_camera_frame(_camera(), 33)
+    assert sent == [33] and w.wt.worker.busy.is_set()
+    w.wt.worker.busy.clear()
