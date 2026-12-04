@@ -156,12 +156,14 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     }
 
     /// サイドカーへ圧縮しない画像（BMP）を送るか：動画ファイルのフレームと，深度推定を使うとき
+    /// （動画ファイルのフレームは VideoImporter が InferenceImage で圧縮しない画像を作って渡す）
     static func sendsLossless(fromFile: Bool, depthOn: Bool) -> Bool { fromFile || depthOn }
 
     /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。
+    /// pb は書き出す動画・表示に使う画像，payload はサイドカーへ送る推論用の画像（InferenceImage．Python 版に揃えたもの）。
     /// 送れたら結果の期限（秒．frameDeadline），送れなければ nil
-    func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int) -> TimeInterval? {
-        submit(pb, originalMs: ms, fromFile: true)
+    func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int, payload: InferencePayload) -> TimeInterval? {
+        submit(pb, originalMs: ms, fromFile: true, payload: payload)
     }
 
     /// サイドカーが動いているか（終了していれば false）
@@ -172,16 +174,25 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     /// 送れたら結果の期限（秒），送れなければ nil
     @discardableResult
-    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> TimeInterval? {
+    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool,
+                        payload: InferencePayload? = nil) -> TimeInterval? {
         guard client.isReady, !client.isBusy else { return nil }
-        // 動画ファイルのフレームと，深度推定を使うときは，画素を平均して縮小し，圧縮しない（BMP）で送る（Python 版は元の画像を
-        // INTER_AREA で縮小して圧縮せずに使う）。Depth Pro 2 の焦点距離の推定（最初のフレームで 1 度だけ）が入力の画質に敏感で，
-        // 粗い縮小と JPEG の圧縮で距離が Python 版より大きく出ていた。動画の処理のランドマークも Python 版に少し近づく
-        // （LISTEN2 の 300 フレームで肩の中点の x の差の最大 0.0027 → 0.0016）。カメラ映像（深度推定なし）は従来どおり JPEG
-        let lossless = Self.sendsLossless(fromFile: fromFile, depthOn: queue.sync { depthConfig.on })
-        guard let image = FrameEncoder.cgImage(from: pb),
-              let jpeg = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return nil }
-        let size = (width: Self.inferenceWidth, height: FrameEncoder.scaledHeight(image, width: Self.inferenceWidth))
+        guard let image = FrameEncoder.cgImage(from: pb) else { return nil }
+        let jpeg: Data
+        let size: (width: Int, height: Int)
+        if let payload {
+            // 動画ファイルのフレーム：呼び出し側で作った推論用の画像（InferenceImage）をそのまま送る
+            jpeg = payload.data
+            size = (payload.width, payload.height)
+        } else {
+            // カメラ映像：深度推定を使うときは画素を平均して縮小し，圧縮しない（BMP）で送る（Python 版は元の画像を
+            // INTER_AREA で縮小して圧縮せずに使う）。Depth Pro 2 の焦点距離の推定（最初のフレームで 1 度だけ）が入力の画質に
+            // 敏感で，粗い縮小と JPEG の圧縮で距離が Python 版より大きく出ていた。深度推定なしは従来どおり JPEG
+            let lossless = Self.sendsLossless(fromFile: fromFile, depthOn: queue.sync { depthConfig.on })
+            guard let encoded = FrameEncoder.encode(image, width: Self.inferenceWidth, lossless: lossless) else { return nil }
+            jpeg = encoded
+            size = (Self.inferenceWidth, FrameEncoder.scaledHeight(image, width: Self.inferenceWidth))
+        }
         let (wire, heavy): (Int, Bool) = queue.sync {
             let heavy = expectHeavyFrame || lastSentSize.map { $0 != size } ?? true
             var w = originalMs + wireOffset

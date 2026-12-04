@@ -228,11 +228,92 @@ nonisolated enum SelfCheck {
         if let fixturePath { checkNormalizeFixture(fixturePath, check) }
         checkDepth(check)
         checkSidecarReplies(check)
+        checkInferenceImage(check)
         checkStreamingJSON(check)
         checkRecorderOutput(check)
 
         print(failures == 0 ? "all logic checks passed" : "\(failures) check(s) failed")
         return failures == 0 ? 0 : 1
+    }
+
+    /// 動画ファイルのフレームの推論用の画像（InferenceImage）：色空間の判定，BT.601 の変換，面積で平均する縮小，BMP。
+    /// 期待値は Python 版の OpenCV（cv2.VideoCapture（FFmpeg 7.1 の swscale）・cv2.resize の INTER_AREA）で求めた値
+    private static func checkInferenceImage(_ check: (Bool, String) -> Void) {
+        let tagged: [String: Any] = [kCVImageBufferYCbCrMatrixKey as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String]
+        check(InferenceImage.usesBT601(formatExtensions: nil) && InferenceImage.usesBT601(formatExtensions: [:])
+              && !InferenceImage.usesBT601(formatExtensions: tagged),
+              "推論用の画像：色空間の情報（YCbCr の係数）が無い動画だけ BT.601 で RGB にする")
+        check(InferenceImage.yuvPixelFormat(formatExtensions: [kCMFormatDescriptionExtension_FullRangeVideo as String: true])
+              == kCVPixelFormatType_420YpCbCr8PlanarFullRange
+              && InferenceImage.yuvPixelFormat(formatExtensions: nil) == kCVPixelFormatType_420YpCbCr8Planar,
+              "推論用の画像：YCbCr は 3 面で受け取る（フル レンジの動画は f420，それ以外は y420）")
+        check(InferenceImage.scaledHeight(width: 1280, height: 720, to: 640) == 360
+              && InferenceImage.scaledHeight(width: 1000, height: 563, to: 640) == 360
+              && InferenceImage.scaledHeight(width: 1542, height: 868, to: 640) == 360,
+              "推論用の画像：縮小後の高さは四捨五入（Python 版と同じ）")
+
+        // BMP（24 bit，下から上）を読む：(幅, 高さ, 画素（上の行から．B, G, R）)。ImageIO でも読めること
+        func pixels(_ p: InferencePayload?) -> (Int, Int, [[UInt8]])? {
+            guard let p, p.data.count >= 54, p.data[0] == 0x42, p.data[1] == 0x4d,
+                  let src = CGImageSourceCreateWithData(p.data as CFData, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil), img.width == p.width, img.height == p.height
+            else { return nil }
+            let bytes = [UInt8](p.data), stride = (p.width * 3 + 3) & ~3
+            let rows = (0..<p.height).map { y -> [UInt8] in
+                let start = 54 + (p.height - 1 - y) * stride
+                return Array(bytes[start..<start + p.width * 3])
+            }
+            return (p.width, p.height, rows)
+        }
+        // BT.601（limited range）：2×2 ごとに同じ色差（最近傍）。左の 2 列は無彩色，右の 2 列は Cb = 90，Cr = 240
+        let luma: [UInt8] = [235, 16, 81, 128, 200, 50, 81, 128]
+        let cbs: [UInt8] = [128, 90], crs: [UInt8] = [128, 240]
+        let yuv = luma.withUnsafeBufferPointer { l in
+            cbs.withUnsafeBufferPointer { cb in
+                crs.withUnsafeBufferPointer { cr in
+                    pixels(InferenceImage.payload(luma: l.baseAddress!, lumaRowBytes: 4, cb: cb.baseAddress!, cr: cr.baseAddress!,
+                                                  chromaRowBytes: 2, width: 4, height: 2, fullRange: false, outWidth: 4))
+                }
+            }
+        }
+        let expected601: [[UInt8]] = [[253, 253, 253, 0, 0, 0, 0, 0, 252, 52, 53, 255],
+                                      [212, 212, 212, 38, 38, 38, 0, 0, 252, 52, 53, 255]]
+        check(yuv?.0 == 4 && yuv?.1 == 2 && yuv?.2 == expected601,
+              "推論用の画像：YCbCr を BT.601（limited range）で swscale の変換表を使って RGB にする（cv2.VideoCapture と同じ値．"
+              + "BT.709 なら右下は 50, 79, 255）")
+        let t = InferenceImage.swscaleLimited
+        check(t.bgr(y: 32, cb: 128, cr: 128) == (17, 17, 17) && t.bgr(y: 17, cb: 128, cr: 128) == (0, 0, 0)
+              && t.bgr(y: 18, cb: 128, cr: 128) == (1, 1, 1) && t.bgr(y: 96, cb: 128, cr: 128) == (91, 91, 91),
+              "推論用の画像：swscale の変換表は式で計算した値より少し暗い（Y = 32 → 17．cv2.VideoCapture で測った値）")
+        let fullRange = [UInt8](arrayLiteral: 255, 0).withUnsafeBufferPointer { l in
+            [UInt8](arrayLiteral: 128).withUnsafeBufferPointer { c in
+                pixels(InferenceImage.payload(luma: l.baseAddress!, lumaRowBytes: 2, cb: c.baseAddress!, cr: c.baseAddress!,
+                                              chromaRowBytes: 1, width: 2, height: 1, fullRange: true, outWidth: 2))
+            }
+        }
+        check(fullRange?.2 == [[255, 255, 255, 0, 0, 0]], "推論用の画像：フル レンジは Y をそのまま使う")
+
+        // 面積で平均する縮小（BGRA．B, G, R に別の値を入れてチャンネルの順も確かめる）
+        func area(_ rows: [[UInt8]], to width: Int) -> [[UInt8]]? {
+            let h = rows.count, w = rows[0].count
+            var bgra = [UInt8](repeating: 255, count: w * h * 4)
+            for y in 0..<h { for x in 0..<w {
+                let v = rows[y][x]
+                bgra[(y * w + x) * 4] = v; bgra[(y * w + x) * 4 + 1] = 255 - v; bgra[(y * w + x) * 4 + 2] = 7
+            } }
+            return bgra.withUnsafeBufferPointer {
+                pixels(InferenceImage.payload(bgra: $0.baseAddress!, width: w, height: h, rowBytes: w * 4, outWidth: width))?.2
+            }
+        }
+        func bgr(_ vs: [UInt8]) -> [UInt8] { vs.flatMap { [$0, 255 - $0, 7] } }
+        check(area([[0, 50, 100, 150, 200]], to: 2) == [bgr([40, 160])]
+              && area([[10, 20, 30, 41], [50, 60, 70, 80]], to: 2) == [bgr([35, 55])]
+              && area([[0, 0, 0, 255, 255, 255, 255]], to: 3) == [bgr([0, 182, 255])],
+              "推論用の画像：面積で平均して縮小する（cv2.resize の INTER_AREA と同じ値）")
+        let taps = InferenceImage.areaTaps(source: 1542, destination: 640)
+        check(taps.count == 640 && taps.allSatisfy { abs($0.reduce(0) { $0 + $1.weight } - 1) < 1e-5 }
+              && taps.first?.first?.index == 0 && taps.last?.last?.index == 1541,
+              "推論用の画像：縮小の重みは出力の画素ごとに和が 1 で，元の画像の端から端までを覆う")
     }
 
     /// サイドカーの応答の扱い：モードの応答と要求の通し番号の照合，読めない・有限でない結果の行
@@ -294,7 +375,8 @@ nonisolated enum SelfCheck {
         } else {
             check(false, "応答：失敗したフレームの結果を読めない")
         }
-        // サイドカーに送る画像：深度推定を使うときは圧縮しない（BMP），それ以外は JPEG。どちらも幅 640 に縮小する
+        // カメラ映像をサイドカーに送る画像：深度推定を使うときは圧縮しない（BMP），それ以外は JPEG。どちらも幅 640 に縮小する
+        // （動画ファイルのフレームは InferenceImage で作る．checkInferenceImage）
         let gctx = CGContext(data: nil, width: 1280, height: 720, bitsPerComponent: 8, bytesPerRow: 0,
                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         gctx?.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))

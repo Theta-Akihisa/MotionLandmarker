@@ -52,10 +52,22 @@ nonisolated enum VideoImporter {
         guard let track = asset.tracks(withMediaType: .video).first,
               let reader = try? AVAssetReader(asset: asset) else { throw ImportError.cannotOpen }
         let total = Int((asset.duration.seconds * Double(track.nominalFrameRate)).rounded())
+        // 書き出す動画・表示の画像は従来どおり BGRA で受け取る（AVFoundation の色の変換．書き出す動画の見た目は変えない）
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
         ])
         reader.add(output)
+        // サイドカーへ送る推論用の画像は Python 版（OpenCV）に揃える（InferenceImage）。色空間の情報が無い動画は
+        // AVFoundation が BT.709 として RGB にするが OpenCV は BT.601 とするので，同じトラックを YCbCr でも受け取り，
+        // OpenCV（swscale）と同じ変換表で BT.601 の RGB にする。情報がある動画はその情報に従う（BGRA をそのまま使う）
+        let ext = formatExtensions(of: track)
+        var yuvOutput: AVAssetReaderTrackOutput?
+        if InferenceImage.usesBT601(formatExtensions: ext) {
+            let o = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: InferenceImage.yuvPixelFormat(formatExtensions: ext),
+            ])
+            if reader.canAdd(o) { reader.add(o); yuvOutput = o }
+        }
         reader.startReading()
 
         let stem = videoURL.deletingPathExtension().lastPathComponent
@@ -89,15 +101,22 @@ nonisolated enum VideoImporter {
         do {
             while let sb = output.copyNextSampleBuffer() {
                 if isCancelled() { break }
+                // YCbCr の出力も 1 フレーム進める（同じトラックなので同じ時刻のフレームが来る．来なければ BGRA から作る）
+                let yuv = yuvOutput?.copyNextSampleBuffer()
                 guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
-                let ms = Int((CMSampleBufferGetPresentationTimeStamp(sb).seconds * 1000).rounded())
+                let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                let ms = Int((pts.seconds * 1000).rounded())
+                let yuvPB = yuv.flatMap { CMSampleBufferGetPresentationTimeStamp($0) == pts ? CMSampleBufferGetImageBuffer($0) : nil }
+                let width = LandmarkPipeline.inferenceWidth
+                guard let payload = yuvPB.flatMap({ InferenceImage.payload(yuv: $0, width: width) })
+                        ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
                 // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
                 // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
                 // （画像の変換に失敗したなど）飛ばす
                 var deadline: TimeInterval?
                 for attempt in 0..<sendAttempts {
                     guard pipeline.waitUntilIdle(isCancelled: isCancelled) else { break }
-                    deadline = pipeline.handleFileFrame(pb, ms)
+                    deadline = pipeline.handleFileFrame(pb, ms, payload: payload)
                     if deadline != nil { break }
                     if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
                     if attempt + 1 < sendAttempts { usleep(20_000) }
@@ -129,6 +148,26 @@ nonisolated enum VideoImporter {
         guard let recorder else { throw ImportError.noFrames }
         return Result(stem: stem, frames: recorder.frameCount, overlayURL: recorder.overlayURL,
                       skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote)
+    }
+
+    /// トラックの最初の形式の拡張情報（色空間の情報など）。読めなければ nil
+    private static func formatExtensions(of track: AVAssetTrack) -> [String: Any]? {
+        let box = ExtensionsBox()
+        let loaded = DispatchSemaphore(value: 0)
+        Task.detached {
+            let fd = try? await track.load(.formatDescriptions).first
+            box.set(fd.flatMap { CMFormatDescriptionGetExtensions($0) as? [String: Any] })
+            loaded.signal()
+        }
+        loaded.wait()
+        return box.get()
+    }
+
+    private final class ExtensionsBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: [String: Any]?
+        func set(_ v: [String: Any]?) { lock.lock(); value = v; lock.unlock() }
+        func get() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return value }
     }
 
     /// 送ったフレームの処理が終わるのを待つ。短い刻みで待ち，サイドカーが終了したら失敗にする

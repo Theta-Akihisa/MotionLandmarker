@@ -1,0 +1,267 @@
+//
+//  InferenceImage.swift
+//  MotionLandmarker
+//
+//  動画ファイルのフレームをサイドカーへ送るときの推論用の画像を作る（書き出す動画の画像とは別）。
+//  Python 版（cv2.VideoCapture で読み，cv2.resize の INTER_AREA で幅 640 に縮小し，圧縮しない）にできるだけ揃える：
+//    - 色：OpenCV（FFmpeg の swscale）は動画の色空間の情報によらず BT.601（色差は最近傍で拡大，swscale の変換表）で
+//      RGB にする。AVFoundation は情報の無い動画を BT.709 として RGB にするため，1 人モードで別の人を選ぶことがあった
+//      （108DA の動画で全フレーム）。色空間の情報が無い動画は YCbCr のまま受け取り，swscale と同じ変換表で RGB にする
+//      （OpenCV と同じ値）。情報がある動画はその情報に従う（AVFoundation の BGRA をそのまま使う．OpenCV は情報があっても
+//      BT.601 にするので，その場合は Python 版と色が揃わない）。
+//    - 縮小：画素の重なりの面積で平均する（INTER_AREA と同じ重み）。CGContext の .high はこれよりぼけ，
+//      far5 で最初に人が見つかるまでが遅れていた。
+//    - 圧縮しない（24 bit の BMP．サイドカーは cv2.imdecode で読む）。Depth Pro 2 の焦点距離の推定は画素の値の小さな違い
+//      （JPEG の圧縮，1 の明るさの差）でも数 % 変わるため，Python 版と同じ画素にする。
+//
+
+import Accelerate
+import CoreMedia
+import CoreVideo
+import Foundation
+
+/// サイドカーへ送る画像（符号化したもの）とその大きさ
+nonisolated struct InferencePayload: Sendable {
+    let data: Data
+    let width: Int
+    let height: Int
+}
+
+nonisolated enum InferenceImage {
+    /// 動画のトラックの形式（拡張情報）から，推論用の画像を YCbCr から BT.601 で作るか。
+    /// YCbCr の係数（kCVImageBufferYCbCrMatrixKey）が無い動画（色空間の情報が無い）だけ true
+    static func usesBT601(formatExtensions ext: [String: Any]?) -> Bool {
+        ext?[kCVImageBufferYCbCrMatrixKey as String] == nil
+    }
+
+    /// YCbCr で受け取るときの画素形式（3 面の 4:2:0．フル レンジの動画は f420，それ以外は y420）。
+    /// 2 面の 420v で受け取ると色差が FFmpeg のデコードと少し違う値になる（far5 で最大 11．y420 は Y も色差も一致する）
+    static func yuvPixelFormat(formatExtensions ext: [String: Any]?) -> OSType {
+        (ext?[kCMFormatDescriptionExtension_FullRangeVideo as String] as? Bool) == true
+            ? kCVPixelFormatType_420YpCbCr8PlanarFullRange : kCVPixelFormatType_420YpCbCr8Planar
+    }
+
+    /// 幅 width に縮小したときの高さ（Python 版と同じく四捨五入）
+    static func scaledHeight(width w: Int, height h: Int, to width: Int) -> Int {
+        max(1, Int((Double(h) * Double(width) / Double(max(1, w))).rounded()))
+    }
+
+    /// 面積で平均する縮小の重み（cv2 の INTER_AREA の縮小と同じ）：出力の i 番目の画素は元の [i·s, (i+1)·s) を覆い
+    /// （s = source / destination），元の画素 j の重みは重なりの長さ / s。拡大（s < 1）も同じ式で求める
+    static func areaTaps(source: Int, destination: Int) -> [[(index: Int, weight: Float)]] {
+        let s = Double(source) / Double(destination)
+        return (0..<destination).map { i in
+            let a = Double(i) * s, b = min(Double(source), Double(i + 1) * s)
+            var taps: [(index: Int, weight: Float)] = []
+            var j = Int(a.rounded(.down))
+            while j < source, Double(j) < b - 1e-9 {
+                let overlap = min(b, Double(j + 1)) - max(a, Double(j))
+                if overlap > 1e-9 { taps.append((j, Float(overlap / s))) }
+                j += 1
+            }
+            return taps
+        }
+    }
+
+    /// 動画ファイルのフレーム（32BGRA．色空間の情報がある動画）→ 推論用の画像
+    static func payload(bgra pb: CVPixelBuffer, width: Int) -> InferencePayload? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+              let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        return payload(bgra: base.assumingMemoryBound(to: UInt8.self), width: CVPixelBufferGetWidth(pb),
+                       height: CVPixelBufferGetHeight(pb), rowBytes: CVPixelBufferGetBytesPerRow(pb), outWidth: width)
+    }
+
+    /// BGRA（1 画素 4 バイト）の画素 → 推論用の画像
+    static func payload(bgra pixels: UnsafePointer<UInt8>, width w: Int, height h: Int, rowBytes: Int,
+                        outWidth: Int) -> InferencePayload? {
+        payload(width: w, height: h, outWidth: outWidth) { y, b, g, r in
+            let row = pixels + y * rowBytes
+            vDSP_vfltu8(row, 4, b, 1, vDSP_Length(w))
+            vDSP_vfltu8(row + 1, 4, g, 1, vDSP_Length(w))
+            vDSP_vfltu8(row + 2, 4, r, 1, vDSP_Length(w))
+        }
+    }
+
+    /// BT.601 の YCbCr → RGB の変換表（FFmpeg 7.1 の swscale（libswscale/yuv2rgb.c の ff_yuv2rgb_c_init_tables，
+    /// 24 bit の場合）と同じ作り方）。OpenCV の cv2.VideoCapture は BGR24 への変換にこの表を使うので，同じ表で同じ値になる
+    /// （係数を固定小数点で丸めるため，式で計算した値より 1〜2 暗い）。
+    /// 出力のチャンネルの値は luma[Y + offset]，offset は B: b[Cb]，G: gU[Cb] + gV[Cr]，R: r[Cr]
+    struct SwscaleTable: Sendable {
+        let luma: [Float]          // 2048 個
+        let b: [Float], gU: [Float], gV: [Float], r: [Float]   // 256 個ずつ
+
+        init(fullRange: Bool) {
+            // ff_yuv2rgb_coeffs[SWS_CS_ITU601] = {crv, cbu, cgu, cgv}，contrast = saturation = 1 << 16，brightness = 0
+            var crv: Int64 = 104597, cbu: Int64 = 132201, cgu: Int64 = -25675, cgv: Int64 = -53279
+            var cy: Int64 = 1 << 16, oy: Int64 = 0
+            if !fullRange {
+                cy = cy * 255 / 219
+                oy = 16 << 16
+            } else {
+                crv = crv * 224 / 255; cbu = cbu * 224 / 255; cgu = cgu * 224 / 255; cgv = cgv * 224 / 255
+            }
+            // 色差の係数を cy で割る（C の整数の割り算と同じく 0 に向かって切り捨てる．Swift の / も同じ）
+            func scaled(_ k: Int64) -> Int64 { (k * (1 << 16) + 0x8000) / max(cy, 1) }
+            crv = scaled(crv); cbu = scaled(cbu); cgu = scaled(cgu); cgv = scaled(cgv)
+            let yoffs: Int64 = (fullRange ? 384 : 326) + 512
+            let yb: Int64 = -(384 << 16) - 512 * cy - oy
+            luma = (0..<Int64(2048)).map { i in Float(min(255, max(0, (yb + i * cy + 0x8000) >> 16))) }
+            func offsets(_ k: Int64, base: Int64) -> [Float] {
+                (0..<Int64(256)).map { c in Float(base - (k >> 9) + ((c * k) >> 16)) }
+            }
+            b = offsets(cbu, base: yoffs)
+            r = offsets(crv, base: yoffs)
+            gU = offsets(cgu, base: yoffs)
+            gV = offsets(cgv, base: 0)
+        }
+
+        /// 1 画素の (B, G, R)（SelfCheck 用．payload と同じ表を引く）
+        func bgr(y: UInt8, cb: UInt8, cr: UInt8) -> (UInt8, UInt8, UInt8) {
+            func at(_ o: Float) -> UInt8 { UInt8(luma[Int(o) + Int(y)]) }
+            return (at(b[Int(cb)]), at(gU[Int(cb)] + gV[Int(cr)]), at(r[Int(cr)]))
+        }
+    }
+
+    static let swscaleLimited = SwscaleTable(fullRange: false)
+    static let swscaleFull = SwscaleTable(fullRange: true)
+
+    /// 動画ファイルのフレーム（y420 / f420）→ BT.601 で RGB にした推論用の画像。OpenCV（swscale）と同じく，
+    /// 色差は最近傍で拡大し（2 画素・2 行で同じ値），元の大きさの 8 bit の RGB にしてから縮小する
+    static func payload(yuv pb: CVPixelBuffer, width: Int) -> InferencePayload? {
+        let full: Bool
+        switch CVPixelBufferGetPixelFormatType(pb) {
+        case kCVPixelFormatType_420YpCbCr8Planar: full = false
+        case kCVPixelFormatType_420YpCbCr8PlanarFullRange: full = true
+        default: return nil
+        }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard CVPixelBufferGetPlaneCount(pb) == 3,
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+              let cbBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+              let crBase = CVPixelBufferGetBaseAddressOfPlane(pb, 2) else { return nil }
+        return payload(luma: yBase.assumingMemoryBound(to: UInt8.self), lumaRowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                       cb: cbBase.assumingMemoryBound(to: UInt8.self), cr: crBase.assumingMemoryBound(to: UInt8.self),
+                       chromaRowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                       width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), fullRange: full, outWidth: width)
+    }
+
+    /// 4:2:0 の YCbCr（Y・Cb・Cr の 3 面．Cb と Cr の面は 1 行のバイト数が同じ）→ BT.601 で RGB にした推論用の画像
+    static func payload(luma: UnsafePointer<UInt8>, lumaRowBytes: Int, cb cbPlane: UnsafePointer<UInt8>,
+                        cr crPlane: UnsafePointer<UInt8>, chromaRowBytes: Int,
+                        width w: Int, height h: Int, fullRange: Bool, outWidth: Int) -> InferencePayload? {
+        let table = fullRange ? swscaleFull : swscaleLimited
+        let cw = (w + 1) / 2
+        let yRow = UnsafeMutablePointer<Float>.allocate(capacity: w)
+        let cb = UnsafeMutablePointer<Float>.allocate(capacity: cw)
+        let cr = UnsafeMutablePointer<Float>.allocate(capacity: cw)
+        let offB = UnsafeMutablePointer<Float>.allocate(capacity: 2 * cw)
+        let offG = UnsafeMutablePointer<Float>.allocate(capacity: 2 * cw)
+        let offGV = UnsafeMutablePointer<Float>.allocate(capacity: 2 * cw)
+        let offR = UnsafeMutablePointer<Float>.allocate(capacity: 2 * cw)
+        defer { [yRow, cb, cr, offB, offG, offGV, offR].forEach { $0.deallocate() } }
+        let n = vDSP_Length(w), cn = vDSP_Length(cw)
+        var one: Float = 1, zero: Float = 0
+        // 表を引く（vDSP_vtabi は位置が整数なら表の値そのもの）。色差の表は 2 画素ずつ同じ値を書く
+        func lookup(_ src: UnsafeMutablePointer<Float>, _ t: [Float], _ dst: UnsafeMutablePointer<Float>) {
+            t.withUnsafeBufferPointer { tp in
+                vDSP_vtabi(src, 1, &one, &zero, tp.baseAddress!, vDSP_Length(tp.count), dst, 2, cn)
+                vDSP_vtabi(src, 1, &one, &zero, tp.baseAddress!, vDSP_Length(tp.count), dst + 1, 2, cn)
+            }
+        }
+        var chromaRow = -1
+        return payload(width: w, height: h, outWidth: outWidth) { y, b, g, r in
+            if y / 2 != chromaRow {
+                chromaRow = y / 2
+                vDSP_vfltu8(cbPlane + chromaRow * chromaRowBytes, 1, cb, 1, cn)
+                vDSP_vfltu8(crPlane + chromaRow * chromaRowBytes, 1, cr, 1, cn)
+                lookup(cb, table.b, offB)
+                lookup(cr, table.r, offR)
+                lookup(cb, table.gU, offG)
+                lookup(cr, table.gV, offGV)
+                vDSP_vadd(offG, 1, offGV, 1, offG, 1, vDSP_Length(2 * cw))
+            }
+            vDSP_vfltu8(luma + y * lumaRowBytes, 1, yRow, 1, n)
+            table.luma.withUnsafeBufferPointer { lp in
+                for (off, out) in [(offB, b), (offG, g), (offR, r)] {
+                    vDSP_vadd(yRow, 1, off, 1, out, 1, n)
+                    vDSP_vtabi(out, 1, &one, &zero, lp.baseAddress!, vDSP_Length(lp.count), out, 1, n)
+                }
+            }
+        }
+    }
+
+    /// 元の画像（readRow が y 行目の B, G, R を 0〜255 の float で書く）を幅 outWidth に面積で平均して縮小し，
+    /// 24 bit の BMP にする
+    static func payload(width w: Int, height h: Int, outWidth dw: Int,
+                        readRow: (_ y: Int, _ b: UnsafeMutablePointer<Float>, _ g: UnsafeMutablePointer<Float>,
+                                  _ r: UnsafeMutablePointer<Float>) -> Void) -> InferencePayload? {
+        guard w > 0, h > 0, dw > 0 else { return nil }
+        let dh = scaledHeight(width: w, height: h, to: dw)
+        let stride = (dw * 3 + 3) & ~3
+        guard stride * dh < Int(UInt32.max) - 54 else { return nil }   // BMP に書ける大きさ
+        let xTaps = areaTaps(source: w, destination: dw)
+        let yTaps = areaTaps(source: h, destination: dh)
+        let headerSize = 54
+        // 縦に縮小（元の行に重みを掛けて足す）→ 横に縮小（列ごとに重みを掛けて足す）。B, G, R の面ごとに持つ
+        let src = UnsafeMutablePointer<Float>.allocate(capacity: 3 * w)
+        let vert = UnsafeMutablePointer<Float>.allocate(capacity: 3 * dh * w)
+        let small = UnsafeMutablePointer<Float>.allocate(capacity: dh * dw)
+        defer { src.deallocate(); vert.deallocate(); small.deallocate() }
+        vDSP_vclr(vert, 1, vDSP_Length(3 * dh * w))
+        var loaded = -1
+        for (i, taps) in yTaps.enumerated() {
+            for t in taps {
+                if t.index != loaded {
+                    readRow(t.index, src, src + w, src + 2 * w)
+                    loaded = t.index
+                }
+                var wgt = t.weight
+                for c in 0..<3 {
+                    let v = vert + (c * dh + i) * w
+                    vDSP_vsma(src + c * w, 1, &wgt, v, 1, v, 1, vDSP_Length(w))
+                }
+            }
+        }
+        var data = Data(count: headerSize + stride * dh)
+        data.withUnsafeMutableBytes { raw in
+            let out = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            writeBMPHeader(out, width: dw, height: dh, stride: stride)
+            for c in 0..<3 {
+                let plane = vert + c * dh * w
+                vDSP_vclr(small, 1, vDSP_Length(dh * dw))
+                for (j, taps) in xTaps.enumerated() {
+                    for t in taps {
+                        var wgt = t.weight
+                        vDSP_vsma(plane + t.index, w, &wgt, small + j, dw, small + j, dw, vDSP_Length(dh))
+                    }
+                }
+                // 0.5 を足して切り捨てる（四捨五入．0.5 は切り上げ：cv2 の INTER_AREA の整数倍の縮小と同じ）。
+                // 0〜255 に収め，BMP の行（下から上）の c 番目のバイト（B, G, R の順）に書く
+                var half: Float = 0.5, lo: Float = 0, hi: Float = 255
+                vDSP_vsadd(small, 1, &half, small, 1, vDSP_Length(dh * dw))
+                vDSP_vclip(small, 1, &lo, &hi, small, 1, vDSP_Length(dh * dw))
+                for y in 0..<dh {
+                    vDSP_vfixu8(small + y * dw, 1, out + headerSize + (dh - 1 - y) * stride + c, 3, vDSP_Length(dw))
+                }
+            }
+        }
+        return InferencePayload(data: data, width: dw, height: dh)
+    }
+
+    /// 24 bit・下から上の BMP（BITMAPFILEHEADER + BITMAPINFOHEADER，54 バイト）のヘッダを書く
+    static func writeBMPHeader(_ p: UnsafeMutablePointer<UInt8>, width: Int, height: Int, stride: Int) {
+        func put(_ v: UInt32, _ at: Int, _ n: Int) { for k in 0..<n { p[at + k] = UInt8((v >> (8 * UInt32(k))) & 0xff) } }
+        for k in 0..<54 { p[k] = 0 }
+        p[0] = 0x42; p[1] = 0x4d                          // "BM"
+        put(UInt32(54 + stride * height), 2, 4)           // ファイルの大きさ
+        put(54, 10, 4)                                    // 画素の位置
+        put(40, 14, 4)                                    // BITMAPINFOHEADER の大きさ
+        put(UInt32(width), 18, 4); put(UInt32(height), 22, 4)
+        put(1, 26, 2); put(24, 28, 2)                     // 面の数，1 画素のビット数
+        put(UInt32(stride * height), 34, 4)               // 画素の大きさ
+        put(2835, 38, 4); put(2835, 42, 4)                // 解像度（72 dpi）
+    }
+}
