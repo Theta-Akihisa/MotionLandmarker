@@ -659,6 +659,9 @@ class MainWindow(QMainWindow):
         if index < 0 or index >= len(getattr(self, "_devices", [])):
             return
         d = self._devices[index]
+        if getattr(self, "_selected_camera_id", None) not in (None, d.id()):
+            self.wt.worker.pipeline.reset_depth_focal()     # 画角の違うカメラでは焦点距離も違う
+        self._selected_camera_id = d.id()
         self.camera.select(d)
         self.video.badge_bl = d.description()
         self.video.message = None

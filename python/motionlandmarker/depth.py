@@ -225,8 +225,13 @@ class DepthEstimator:
         self.device = ""
         self.last_ms = 0.0          # 直近の推定にかかった時間
         self.interval_ms = INTERVAL_MS  # 推定の間隔（Pipeline がモードに応じて変える）
+        self._reset_focal = False
         self._thread = threading.Thread(target=self._run, name="depth", daemon=True)
         self._thread.start()
+
+    def reset_focal(self):
+        """次の推定の前に焦点距離を捨てる（カメラを切り替えたとき．画角が違えば焦点距離も違う）."""
+        self._reset_focal = True
 
     def submit(self, bgr: np.ndarray, timestamp_ms: int):
         with self._cond:
@@ -274,6 +279,9 @@ class DepthEstimator:
                 self._pending = None
             t = time.monotonic()
             try:
+                if self._reset_focal:
+                    self._reset_focal = False
+                    model.f_px_full = model.full_width = None
                 d = model.estimate(bgr, ts)
             except Exception as e:
                 self.error = f"{type(e).__name__}: {e}"

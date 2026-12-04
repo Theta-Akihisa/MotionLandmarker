@@ -83,6 +83,14 @@ class Pipeline:
         使えない環境（未インストール，ML_DEPTH=off）ではオンにしない．"""
         self.depth_enabled = on and D.available()
 
+    def reset_depth_focal(self):
+        """カメラを切り替えたら，深度推定が覚えている焦点距離を捨てて推定し直させる
+        （同じ幅のまま画角の違うカメラに替わると，前のカメラの焦点距離で距離を計算し続けるため）．
+        GUI のスレッドから呼ぶので，推定のスレッドには印を立てるだけにする（次の推定の前に捨てる）."""
+        a = self._depth_async
+        if a is not None:
+            a.reset_focal()
+
     @property
     def depth_status(self) -> str:
         """状態表示用（例：「深度 CPU 160 ms」．使えなければその理由）."""

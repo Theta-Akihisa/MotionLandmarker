@@ -404,3 +404,24 @@ def test_pause_updates_play_button(window, qapp):
     assert w.btn_play.text() == "▶"
     w.playback.url = None
     w.playback.cap = None
+
+
+def test_camera_switch_resets_depth_focal(window):
+    """別のカメラに切り替えたら深度推定の焦点距離を捨てさせる（同じカメラを選び直しただけなら捨てない）."""
+    w = window
+
+    class Dev:
+        def __init__(self, i): self._i = i
+        def id(self): return self._i
+        def description(self): return f"cam{self._i}"
+
+    calls = []
+    w.wt.worker.pipeline.reset_depth_focal = lambda: calls.append(1)
+    w.camera.select = lambda d: None        # 本物のカメラは開かない
+    w._devices = [Dev(b"a"), Dev(b"b")]
+    w._selected_camera_id = None
+    w._on_camera_selected(0)
+    w._on_camera_selected(0)
+    assert calls == []
+    w._on_camera_selected(1)
+    assert calls == [1]

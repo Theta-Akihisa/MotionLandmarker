@@ -206,3 +206,12 @@ def test_not_installed(monkeypatch):
     p.set_depth(True)
     assert not p.depth_enabled
     p.close()
+
+
+def test_depth_estimator_reset_focal_flag():
+    """reset_focal は推定のスレッドに印を立てるだけ（次の推定の前に焦点距離を捨てる）."""
+    from motionlandmarker import depth as D
+    e = D.DepthEstimator.__new__(D.DepthEstimator)
+    e._reset_focal = False
+    e.reset_focal()
+    assert e._reset_focal is True
