@@ -42,7 +42,8 @@ def import_video(video: Path, output_root: Path, pipeline: Pipeline, multi_perso
             result = pipeline.process(frame, ts)
             sent += 1
             if result.recording_error:
-                raise RuntimeError(f"書き出しを始められません: {result.recording_error}")
+                what = "書き出しに失敗しました" if result.recording_stopped is not None else "書き出しを始められません"
+                raise RuntimeError(f"{what}: {result.recording_error}")
             if on_frame is not None:
                 on_frame(result)
             if not recorder_started:

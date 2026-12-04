@@ -294,6 +294,9 @@ class MainWindow(QMainWindow):
         self.last_depth_status = ""
         self.recording = False
         self.saving_recording = False    # 録画を止めて，ワーカーで書き出しを閉じている最中
+        # 録画を始められなかった・書き出しに失敗して止めた（理由, 止めた Recorder | None）．
+        # Stop を押した後に届いても，_on_recording_stopped で理由を出せるように覚えておく
+        self.recording_failure: tuple[str, object] | None = None
         self.closing = False
         self.importing = False
         self.switching_mode = False
@@ -734,13 +737,16 @@ class MainWindow(QMainWindow):
         now = time.monotonic()
         self.inference_times.append(now)
         self.inference_times = [t for t in self.inference_times if t > now - 2]
-        if self.recording and res.recording_error and not self.importing:
-            # 録画は最初のフレームで書き出しを開く（Pipeline.start_recording）．開けなかったら録画をやめる
-            self.recording = False
-            self.btn_record.setText("⏺\nRecord")
-            self.video.badge_tr = None
-            self.msg_label.setText(f"録画を開始できません: {res.recording_error}")
-            self._refresh_buttons()
+        if res.recording_error and not self.importing and (self.recording or self.saving_recording):
+            # 録画は最初のフレームで書き出しを開く（Pipeline.start_recording）．開けなかった・途中で書き出しに
+            # 失敗した（パイプラインが止めている）ら録画をやめる．Stop を押した後なら保存の完了の通知で出す
+            self.recording_failure = (res.recording_error, res.recording_stopped)
+            if self.recording:
+                self.recording = False
+                self.btn_record.setText("⏺\nRecord")
+                self.video.badge_tr = None
+                self._show_recording_failure()
+                self._refresh_buttons()
         if self.recording:
             self.video.badge_tr = f"REC {res.recorded}"
         self.last_accel, self.last_depth_status = res.accel, res.depth_status
@@ -895,6 +901,7 @@ class MainWindow(QMainWindow):
             self.msg_label.setText(f"録画を開始できません: {e}")
             return
         self.recording = True
+        self.recording_failure = None
         self.btn_record.setText("⏹\nStop")
         self.msg_label.setText("")
         self._refresh_buttons()
@@ -906,9 +913,23 @@ class MainWindow(QMainWindow):
         if r is not None:
             self.last_overlay = r.overlay_url
             self.msg_label.setText(f"{r.frame_count} フレームを保存: {self.output_root}")
+        elif error:
+            self.msg_label.setText(f"録画の保存に失敗: {error}")
+        elif self.recording_failure is not None:
+            # 録画を始められなかった・途中で止めた（その理由を空で上書きしない）
+            self._show_recording_failure()
         else:
-            self.msg_label.setText(f"録画の保存に失敗: {error}" if error else "")
+            self.msg_label.setText("")
         self._refresh_buttons()
+
+    def _show_recording_failure(self):
+        error, stopped = self.recording_failure
+        if stopped is None:
+            self.msg_label.setText(f"録画を開始できません: {error}")
+        else:
+            self.last_overlay = stopped.overlay_url
+            self.msg_label.setText(f"書き出しに失敗したため録画を止めました（{stopped.frame_count} フレームを保存: "
+                                   f"{self.output_root}）: {error}")
 
     def _refresh_buttons(self):
         busy = self.recording or self.importing or self.saving_recording

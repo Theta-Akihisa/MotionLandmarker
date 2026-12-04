@@ -187,3 +187,66 @@ def test_history_ring_buffer():
         h.push({"leftWristX": float(i)}, i * 0.1)
     assert h.start_index == 2 and len(h.times) == 3
     assert list(h.values["leftWristX"]) == [2, 3, 4] and np.isnan(h.values["rightWristX"]).all()
+
+
+# ---------------------------------------------------------------- 録画の失敗（recording_error）
+
+def _no_model_pipeline():
+    from motionlandmarker.pipeline import Pipeline
+    pipe = Pipeline()
+    pipe.detector.detect = lambda rgb, ts, depth=None: Frame(timestamp_ms=int(ts))
+    return pipe
+
+
+def _bgr():
+    return np.full((SIZE[1], SIZE[0], 3), 70, np.uint8)
+
+
+def test_recording_error_on_start(tmp_path, monkeypatch):
+    import motionlandmarker.pipeline as pl
+
+    def fail(*a, **k):
+        raise OSError("書けません")
+
+    monkeypatch.setattr(pl, "Recorder", fail)
+    pipe = _no_model_pipeline()
+    pipe.start_recording(tmp_path, "s")
+    res = pipe.process(_bgr(), 0)
+    assert res.recording_error == "OSError: 書けません" and res.recording_stopped is None
+    assert pipe.recorder is None and pipe.process(_bgr(), 33).recording_error is None
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_recording_error_while_recording_stops_and_keeps_rows_aligned(tmp_path, monkeypatch, multi):
+    """録画の途中で書き出しに失敗したら録画を止め，それまでのフレームは動画・CSV・JSON で数が揃う."""
+    import motionlandmarker.recorder as rec
+    from test_close import _assert_consistent
+    pipe = _no_model_pipeline()
+    pipe.start_recording(tmp_path, "s", multi_person=multi)
+    for i in range(6):
+        res = pipe.process(_bgr(), i * 33)
+        assert res.recording_error is None
+    assert res.recorded == 6
+
+    def broken(a):
+        raise ValueError("壊れた値")
+
+    monkeypatch.setattr(rec, "_pose_json", broken)       # 動画と CSV の行を作った後の JSON で失敗する
+    res = pipe.process(_bgr(), 6 * 33)
+    assert res.recording_error == "ValueError: 壊れた値"
+    assert res.recording_stopped is not None and res.recording_stopped.frame_count == 6
+    assert pipe.recorder is None and res.recorded == 0
+    monkeypatch.undo()
+    assert pipe.process(_bgr(), 7 * 33).recording_error is None
+    assert _assert_consistent(tmp_path, "s", multi=multi) == 6
+
+
+def test_recording_error_on_first_frame_discards(tmp_path, monkeypatch):
+    import motionlandmarker.recorder as rec
+    pipe = _no_model_pipeline()
+    pipe.start_recording(tmp_path, "s")
+    monkeypatch.setattr(rec, "_pose_json", lambda a: 1 / 0)
+    res = pipe.process(_bgr(), 0)
+    assert res.recording_error.startswith("ZeroDivisionError") and res.recording_stopped is None
+    assert not (tmp_path / "csv" / "s" / "s_pose.csv").exists()
+    assert not (tmp_path / "video_raw" / "s_raw.mp4").exists()

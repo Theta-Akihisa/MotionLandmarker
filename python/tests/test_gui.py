@@ -313,3 +313,28 @@ def test_settings_strings_are_used(make_window, tmp_path):
     root = tmp_path / "mine"
     w = make_window({"outputRoot": str(root), "liveStyle": "skeleton", "metricMode": "arm"})
     assert w.output_root == root and w.live_style == "skeleton" and w.metric_mode == "arm"
+
+
+# ---------------------------------------------------------------- 録画の失敗の表示
+
+def test_recording_stopped_by_write_error(window, tmp_path):
+    w = window
+    r = _write_recording(tmp_path / "rec", "failed", [Frame(i * 33) for i in range(3)], multi=False, depth_on=False)
+    w.recording = True
+    w._on_result(Processed(_image(), Frame(0), {}, 0, recording_error="OSError: 容量不足", recording_stopped=r))
+    assert not w.recording and w.btn_record.text().endswith("Record")
+    assert "録画を止めました" in w.msg_label.text() and "3 フレーム" in w.msg_label.text()
+    assert "容量不足" in w.msg_label.text() and w.last_overlay == r.overlay_url
+
+
+def test_recording_start_error_not_overwritten_by_stop(window):
+    """Record の直後に Stop を押し，その後に開始の失敗が届いても，保存の完了の通知で理由を消さない."""
+    w = window
+    w._stop_recording.disconnect(w.wt.worker.stop_recording)
+    w.recording = True
+    w._toggle_recording()                       # Stop
+    assert w.saving_recording and not w.recording
+    w._on_result(Processed(_image(), Frame(0), {}, 0, recording_error="OSError: 開けません"))
+    w._on_recording_stopped(None, "")
+    assert "録画を開始できません" in w.msg_label.text() and "開けません" in w.msg_label.text()
+    assert not w.saving_recording

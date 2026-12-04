@@ -31,7 +31,9 @@ class Processed:
     overlay: renderer.Overlay | None = None                              # 複数人（重複）の重ね合わせ
     depth_view: "D.DepthView | None" = None                             # 1人モードで深度推定を使うときの深度の画像
     slot_metrics: dict[int, dict[str, float]] = field(default_factory=dict)   # 人物番号 -> 指標（複数人モード）
-    recording_error: str | None = None           # このフレームで録画を始められなかったとき，その理由
+    recording_error: str | None = None           # このフレームで録画を始められなかった・続けられなかったとき，その理由
+    # 書き出しに失敗して止めた録画（それまでのフレームは閉じて保存してある）．始められなかったときは None
+    recording_stopped: Recorder | None = None
     # 状態表示用（GUI のスレッドから検出器を直接読まないように，処理したスレッドで作って渡す）
     accel: str = ""                              # 使っている演算装置（例: "MediaPipe CPU · YOLO MPS"）
     depth_status: str = ""                       # 深度推定の状態（例: "深度 160 ms"）
@@ -201,13 +203,30 @@ class Pipeline:
                     self.recorder = Recorder(root, stem, (w, h), self.fps_hint, multi)
                 except Exception as e:
                     recording_error = f"{type(e).__name__}: {e}"
+            recording_stopped = None
             if self.recorder is not None:
                 self.recorder.depth_on |= self.depth_enabled    # 1 人モードの距離と肩幅（{stem}_depth.json）を書くか
-                self.recorder.append(frame, bgr, metrics)
+                try:
+                    self.recorder.append(frame, bgr, metrics)
+                except Exception as e:
+                    # 書き出しに失敗したら録画を止める（続けると動画と CSV・JSON の行がずれていく）．
+                    # それまでのフレームは閉じて残し，開始の失敗と同じく recording_error で知らせる
+                    # （stop_recording はこのロックを取るので使わない）
+                    r, self.recorder = self.recorder, None
+                    recording_error = f"{type(e).__name__}: {e}"
+                    try:
+                        if r.frame_count:
+                            r.finish()
+                            recording_stopped = r
+                        else:
+                            r.discard()     # 1 フレームも書けなかった（始められなかったのと同じ）
+                    except Exception as e2:
+                        recording_error += f"（閉じるのにも失敗: {type(e2).__name__}: {e2}）"
             recorded = self.recorder.frame_count if self.recorder else 0
             accel, depth_status = self.detector.accel, self.depth_status
         return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay,
-                         depth_view=depth_view, recording_error=recording_error, accel=accel, depth_status=depth_status)
+                         depth_view=depth_view, recording_error=recording_error, recording_stopped=recording_stopped,
+                         accel=accel, depth_status=depth_status)
 
     def start_recording(self, output_root: Path, stem: str, multi_person: bool = False):
         """録画を予約する．Recorder は次に処理するフレームで，そのフレームのサイズで作る

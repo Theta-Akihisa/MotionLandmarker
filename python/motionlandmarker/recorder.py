@@ -108,8 +108,15 @@ class _JsonArrayWriter:
         self._count = 0
 
     def append(self, item):
-        text = json.dumps(item, indent=2)
-        self._f.write(("[\n" if self._count == 0 else ",\n") + "\n".join("  " + line for line in text.split("\n")))
+        self.write(self.encode(item))
+
+    @staticmethod
+    def encode(item) -> str:
+        """要素を書く文字列にする（書く前に全部の要素を作っておけるように write と分ける）."""
+        return "\n".join("  " + line for line in json.dumps(item, indent=2).split("\n"))
+
+    def write(self, text: str):
+        self._f.write(("[\n" if self._count == 0 else ",\n") + text)
         self._count += 1
 
     def close(self):
@@ -204,34 +211,46 @@ class Recorder:
             j.abandon()
 
     def append(self, frame: Frame, background: np.ndarray | None, metrics: dict[str, float]):
+        """1 フレームを書き足す．画像と行を先に全部作ってから書く（作る途中で失敗したら何も書かず，
+        動画・CSV・JSON の行がずれないように）."""
         p = frame.person
         i, ts = self.frame_count, frame.timestamp_ms
-        for writer, img in ((self._raw, renderer.compose(None, background, self.size)),
-                            (self._overlay, renderer.compose(frame, background, self.size)),
-                            (self._skeleton, renderer.compose(frame, None, self.size))):
+        images = []
+        for img in (renderer.compose(None, background, self.size), renderer.compose(frame, background, self.size),
+                    renderer.compose(frame, None, self.size)):
             if img.shape[1] != self.size[0] or img.shape[0] != self.size[1]:
                 img = cv2.resize(img, self.size)
-            writer.write(img)
-        self._face_w.writerow([i, ts] + _xyz_cols(p.face, FACE_COUNT))
-        self._hand_w.writerow([i, ts] + _xyz_cols(p.left_hand, HAND_COUNT) + _xyz_cols(p.right_hand, HAND_COUNT))
-        if p.has_pose:
-            self._pose_w.writerow([i, ts] + [repr(float(v)) for row in p.pose for v in row])
-        else:
-            self._pose_w.writerow([i, ts] + [""] * (POSE_COUNT * 4))
-        self._metrics_w.writerow([i, ts] + [repr(float(metrics[k])) if k in metrics else "" for k in KINDS])
-        self._json_face.append({"frame": i, "timestamp_ms": ts, "landmarks": _xyz_json(p.face, FACE_COUNT)})
-        self._json_hand.append({"frame": i, "timestamp_ms": ts,
-                                "left": _xyz_json(p.left_hand, HAND_COUNT), "right": _xyz_json(p.right_hand, HAND_COUNT)})
-        self._json_pose.append({"frame": i, "timestamp_ms": ts, "landmarks": _pose_json(p.pose)})
+            images.append(img)
+        rows = [
+            (self._face_w, [i, ts] + _xyz_cols(p.face, FACE_COUNT)),
+            (self._hand_w, [i, ts] + _xyz_cols(p.left_hand, HAND_COUNT) + _xyz_cols(p.right_hand, HAND_COUNT)),
+            (self._pose_w, [i, ts] + ([repr(float(v)) for row in p.pose for v in row] if p.has_pose
+                                      else [""] * (POSE_COUNT * 4))),
+            (self._metrics_w, [i, ts] + [repr(float(metrics[k])) if k in metrics else "" for k in KINDS]),
+        ]
+        items = [
+            (self._json_face, {"frame": i, "timestamp_ms": ts, "landmarks": _xyz_json(p.face, FACE_COUNT)}),
+            (self._json_hand, {"frame": i, "timestamp_ms": ts,
+                               "left": _xyz_json(p.left_hand, HAND_COUNT), "right": _xyz_json(p.right_hand, HAND_COUNT)}),
+            (self._json_pose, {"frame": i, "timestamp_ms": ts, "landmarks": _pose_json(p.pose)}),
+        ]
         if self.multi_person:
             people = ([p] if p.has_pose else []) + list(frame.others)
-            self._json_people.append({"frame": i, "timestamp_ms": ts, "people": [_person_json(q) for q in people]})
+            items.append((self._json_people, {"frame": i, "timestamp_ms": ts,
+                                              "people": [_person_json(q) for q in people]}))
         else:
             row = {"frame": i, "timestamp_ms": ts}
             for key in ("distance_m", "shoulder_m"):
                 if getattr(p, key) is not None:
                     row[key] = round(float(getattr(p, key)), 4)
-            self._json_depth.append(row)
+            items.append((self._json_depth, row))
+        texts = [(j, j.encode(item)) for j, item in items]
+        for (writer, _), img in zip(self._writers, images):
+            writer.write(img)
+        for w, r in rows:
+            w.writerow(r)
+        for j, text in texts:
+            j.write(text)
         self.frame_count += 1
 
     def finish(self):
