@@ -33,6 +33,15 @@ class CameraManager {
     @ObservationIgnored private let tap = FrameTap()
     @ObservationIgnored private var allVideoDevices: [AVCaptureDevice] = []
     @ObservationIgnored private var currentDeviceIndex = 0
+    /// セッションにカメラの入力と出力を入れ終えたか。入れ終えたら start（サイドカーの再起動など）で構成し直さない
+    /// （選択中のカメラが既定のカメラに戻る・止めたキャプチャが動き出すのを防ぐ）
+    @ObservationIgnored private var isConfigured = false
+    /// 構成の途中か（許可の確認・カメラの検出の間に start がもう一度呼ばれても 2 回構成しない）
+    @ObservationIgnored private var isConfiguring = false
+    /// カメラの接続・切断の通知を受け取り始めたか（受け取り手を増やさない）
+    @ObservationIgnored private var isObservingDevices = false
+    /// キャプチャを動かしてよいか（stop で false，resume で true）。構成し終えたとき false なら動かさない（再生中など）
+    @ObservationIgnored private var wantsRunning = true
 
     /// カメラを切り替えた（セッションの入力を入れ替え終わった）ときにメインスレッドで呼ばれる
     @ObservationIgnored var onCameraChanged: (@MainActor @Sendable () -> Void)?
@@ -43,17 +52,28 @@ class CameraManager {
         set { tap.onFrame = newValue }
     }
 
+    /// カメラを構成して動かす。構成し終えていれば（または構成の途中なら）何もしない。許可が無い・カメラが無いなどで
+    /// 構成できなかったときは，次の start（サイドカーの再起動など）でもう一度試す
     func start() {
+        guard Self.shouldConfigure(isConfigured: isConfigured, isConfiguring: isConfiguring) else { return }
+        isConfiguring = true
         Task { await configureSession() }
+    }
+
+    /// start でセッションを構成するか（構成し終えていない，かつ構成の途中でない）
+    nonisolated static func shouldConfigure(isConfigured: Bool, isConfiguring: Bool) -> Bool {
+        !isConfigured && !isConfiguring
     }
 
     /// キャプチャを止める（再生中や動画処理中に負荷を下げるため）。設定は保持し，resume で再開できる
     func stop() {
+        wantsRunning = false
         sessionQueue.async { [captureSession] in captureSession.stopRunning() }
     }
 
     /// stop で止めたキャプチャを再開する
     func resume() {
+        wantsRunning = true
         guard isCameraAvailable else { return }
         sessionQueue.async { [captureSession] in
             if !captureSession.isRunning { captureSession.startRunning() }
@@ -62,7 +82,7 @@ class CameraManager {
 
     private func configureSession() async {
         let granted = await AVCaptureDevice.requestAccess(for: .video)
-        guard granted else { permissionDenied = true; return }
+        guard granted else { permissionDenied = true; isConfiguring = false; return }
 
         let tap = self.tap
         let videoOutput = self.videoOutput
@@ -70,15 +90,17 @@ class CameraManager {
         sessionQueue.async { [weak self] in
             guard let self else { return }
 
+            // 構成できなければ，次の start でもう一度試せるようにする
+            let fail = { _ = Task { @MainActor in self.isConfiguring = false } }
             let devices = Self.discoverVideoDevices()
-            guard !devices.isEmpty else { return }
+            guard !devices.isEmpty else { fail(); return }
 
             let device = AVCaptureDevice.systemPreferredCamera
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified)
                 ?? AVCaptureDevice.default(for: .video)
                 ?? devices[0]
 
-            guard let deviceInput = try? AVCaptureDeviceInput(device: device) else { return }
+            guard let deviceInput = try? AVCaptureDeviceInput(device: device) else { fail(); return }
 
             session.beginConfiguration()
             if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
@@ -88,7 +110,6 @@ class CameraManager {
             videoOutput.setSampleBufferDelegate(tap, queue: DispatchQueue(label: "camera.frames"))
             if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
             session.commitConfiguration()
-            session.startRunning()
 
             let initialIndex = devices.firstIndex(of: device) ?? 0
             let name = device.localizedName
@@ -102,6 +123,10 @@ class CameraManager {
                 self.selectedDeviceID = id
                 self.canSwitchCamera = devices.count > 1
                 self.isCameraAvailable = true
+                self.isConfigured = true
+                self.isConfiguring = false
+                // 構成の間に stop された（再生中・動画処理中）なら動かさない（resume で動き出す）
+                if self.wantsRunning { self.resume() }
             }
         }
         observeDeviceChanges()
@@ -109,6 +134,8 @@ class CameraManager {
 
     /// カメラの接続・切断で一覧を更新する
     private func observeDeviceChanges() {
+        guard !isObservingDevices else { return }
+        isObservingDevices = true
         let center = NotificationCenter.default
         for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in

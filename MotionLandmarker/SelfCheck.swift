@@ -370,6 +370,10 @@ nonisolated enum SelfCheck {
               && emptyEdit(0, 0.02) && !emptyEdit(0.019987, 0.02) && emptyEdit(0, 0.004)
               && !VideoImporter.isEmptyEditFrame(.zero, emptyRanges: [], frameDuration: 1.0 / 30),
               "動画の読み出し：先頭の空の編集の区間に返る全画素 0 のフレームを捨てる（区間の終わりの直前の本来のフレームは残す）")
+        check(CameraManager.shouldConfigure(isConfigured: false, isConfiguring: false)
+              && !CameraManager.shouldConfigure(isConfigured: true, isConfiguring: false)
+              && !CameraManager.shouldConfigure(isConfigured: false, isConfiguring: true),
+              "カメラ：構成し終えた・構成の途中なら start（サイドカーの再起動）で構成し直さない（構成できなかったときだけ試し直す）")
         check(VideoImporter.estimatedFrameCount(durationSeconds: 10, fps: 29.97) == 300
               && VideoImporter.estimatedFrameCount(durationSeconds: .nan, fps: 30) == 0
               && VideoImporter.estimatedFrameCount(durationSeconds: .infinity, fps: 30) == 0
