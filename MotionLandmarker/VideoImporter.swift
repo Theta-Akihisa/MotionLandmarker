@@ -123,7 +123,7 @@ nonisolated enum VideoImporter {
                         return nil
                     }
                 }
-                let width = LandmarkPipeline.inferenceWidth
+                let width = LandmarkPipeline.fileInferenceWidth(sourceWidth: CVPixelBufferGetWidth(pb))
                 let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width) }
                 if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
                 guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }

@@ -3,7 +3,8 @@
 //  MotionLandmarker
 //
 //  動画ファイルのフレームをサイドカーへ送るときの推論用の画像を作る（書き出す動画の画像とは別）。
-//  Python 版（cv2.VideoCapture で読み，cv2.resize の INTER_AREA で幅 640 に縮小し，圧縮しない）にできるだけ揃える：
+//  Python 版（cv2.VideoCapture で読み，cv2.resize の INTER_AREA で幅 640 に縮小し，圧縮しない）にできるだけ揃える
+//  （幅 640 未満の動画は元の大きさで作り，拡大はサイドカーが cv2.resize で行う．LandmarkPipeline.fileInferenceWidth）：
 //    - 色：OpenCV（FFmpeg の swscale）は動画の色空間の情報によらず BT.601（色差は最近傍で拡大，swscale の変換表）で
 //      RGB にする。AVFoundation は情報の無い動画を BT.709 として RGB にするため，1 人モードで別の人を選ぶことがあった
 //      （108DA の動画で全フレーム）。色空間の情報が無い動画は YCbCr のまま受け取り，swscale と同じ変換表で RGB にする

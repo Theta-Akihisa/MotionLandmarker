@@ -456,6 +456,9 @@ nonisolated enum SelfCheck {
         check(LandmarkPipeline.sendsLossless(fromFile: true, depthOn: false) && LandmarkPipeline.sendsLossless(fromFile: false, depthOn: true)
               && !LandmarkPipeline.sendsLossless(fromFile: false, depthOn: false),
               "送る画像：動画ファイルのフレームは深度推定によらず圧縮しない．カメラ映像は深度推定を使うときだけ")
+        check(LandmarkPipeline.fileInferenceWidth(sourceWidth: 1920) == 640 && LandmarkPipeline.fileInferenceWidth(sourceWidth: 640) == 640
+              && LandmarkPipeline.fileInferenceWidth(sourceWidth: 639) == 639 && LandmarkPipeline.fileInferenceWidth(sourceWidth: 478) == 478,
+              "送る画像：動画ファイルは幅 640 に縮小し，640 未満は元の大きさのまま（拡大はサイドカーが cv2.resize で行う）")
         let syncReply = DepthStatus(json: ["on": true, "sync": true, "state": "ready"])
         check(syncReply?.sync == true && DepthStatus(json: ["on": false, "error": "x"])?.sync == nil,
               "深度：応答の sync を読む（無ければ nil）")

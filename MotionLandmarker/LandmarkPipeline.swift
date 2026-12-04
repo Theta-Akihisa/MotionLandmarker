@@ -159,6 +159,12 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// （動画ファイルのフレームは VideoImporter が InferenceImage で圧縮しない画像を作って渡す）
     static func sendsLossless(fromFile: Bool, depthOn: Bool) -> Bool { fromFile || depthOn }
 
+    /// 動画ファイルのフレームを送る幅：幅 inferenceWidth 以上の動画は inferenceWidth に縮小し，それより狭い動画は
+    /// 元の大きさのまま送る。Python 版は狭い動画を cv2.resize（INTER_AREA）で 640 に拡大して検出に使い，深度推定は
+    /// 元の大きさで行う。INTER_AREA の拡大は面積の重みと ±1 違うため，拡大はサイドカーで同じ cv2.resize に任せる
+    /// （478×270 の動画で 1 人モードの選ぶ人が 22/82 フレーム，distance_m が 0.87 倍違っていた）
+    static func fileInferenceWidth(sourceWidth: Int) -> Int { min(inferenceWidth, max(1, sourceWidth)) }
+
     /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。
     /// pb は書き出す動画・表示に使う画像，payload はサイドカーへ送る推論用の画像（InferenceImage．Python 版に揃えたもの）。
     /// 送れたら結果の期限（秒．frameDeadline），送れなければ nil
