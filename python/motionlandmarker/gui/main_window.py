@@ -1164,12 +1164,18 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         # 録画中・動画の処理中でも，ワーカーのスレッドで書き出しを閉じてから終える（WorkerThread.stop が
         # 動画の処理を中止させ，処理が戻るのを待ってから後片付けする）．この後に届くワーカーの通知は無視する
+        if self.closing:
+            super().closeEvent(event)
+            return
+        # 長く待つのは書き出しを閉じるときだけ．保存するものが無ければ（推論やモデルの読み込みの途中でも）すぐ終える
+        saving = self.recording or self.saving_recording or self.importing
         self.closing = True
         self.recording = False
         self.chart_timer.stop()
         self.playback.close()
         self.camera.stop()
-        self.wt.stop()
+        self.hide()             # 待っている間に固まった画面を見せない
+        self.wt.stop(None if saving else WorkerThread.SHORT_STOP_TIMEOUT_MS)
         super().closeEvent(event)
 
 

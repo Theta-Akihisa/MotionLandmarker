@@ -11,7 +11,9 @@ GPU の使い方:
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -27,6 +29,8 @@ MODELS = {
     "holistic_landmarker.task": MODEL_BASE + "holistic_landmarker/holistic_landmarker/float16/latest/holistic_landmarker.task",
 }
 MAX_PEOPLE = 5
+# モデルのダウンロードの期限（秒．接続と 1 回の読み出しごと）．ネットワークが止まっていても終了を待たせ続けない
+DOWNLOAD_TIMEOUT = 30.0
 
 MODE_SINGLE = 1
 MODE_MULTI = 2          # 複数人（分割）：全体映像＋人物ごとのタイル
@@ -65,7 +69,13 @@ def _download(name: str, path: Path):
     print(f"downloading {name}...", file=sys.stderr, flush=True)
     tmp = path.with_name(path.name + ".part")
     try:
-        urllib.request.urlretrieve(MODELS[name], tmp)
+        with urllib.request.urlopen(MODELS[name], timeout=DOWNLOAD_TIMEOUT) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+            size = f.tell()
+            expected = r.headers.get("Content-Length")
+        # 途中で切れた（応答の長さに足りない）ものは置き換えない（urlretrieve と同じ）
+        if expected is not None and expected.isdigit() and size < int(expected):
+            raise urllib.error.ContentTooShortError(f"{name}: {size} / {expected} バイトで切れました", None)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)

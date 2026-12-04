@@ -189,3 +189,75 @@ def test_close_while_recording_writes_consistent_output(make_window, qapp):
     stems = [p.name for p in (w.output_root / "csv").iterdir()]
     assert len(stems) == 1 and stems[0].startswith("live_")
     assert _assert_consistent(w.output_root, stems[0]) >= 10
+
+
+# ---------------------------------------------------------------- 閉じるときの待ち時間
+
+def _finish_stuck(w, gate):
+    gate.set()
+    assert w.wt.thread.wait(10000)
+    from motionlandmarker.gui.worker import WorkerThread
+    if w.wt in WorkerThread._unfinished:
+        WorkerThread._unfinished.remove(w.wt)
+
+
+def test_close_without_anything_to_save_does_not_wait_long(make_window, monkeypatch):
+    """保存するものが無ければ，ワーカーが推論の途中で止まっていても長くは待たない（画面は先に隠す）."""
+    from motionlandmarker.gui.worker import WorkerThread
+    monkeypatch.setattr(WorkerThread, "SHORT_STOP_TIMEOUT_MS", 300)
+    w = make_window()
+    _, gate = _block_worker(w)
+    try:
+        t0 = time.monotonic()
+        w.close()
+        assert time.monotonic() - t0 < 3
+        assert not w.isVisible()
+        assert w.wt.thread.isRunning() and WorkerThread.any_unfinished()
+    finally:
+        _finish_stuck(w, gate)
+
+
+@pytest.mark.parametrize("state", ["recording", "saving_recording", "importing"])
+def test_close_while_saving_waits_for_worker(make_window, monkeypatch, state):
+    """録画中・保存中・動画の処理中は，短い期限を過ぎても書き出しが終わるのを待つ."""
+    from motionlandmarker.gui.worker import WorkerThread
+    monkeypatch.setattr(WorkerThread, "SHORT_STOP_TIMEOUT_MS", 100)
+    w = make_window()
+    _, gate = _block_worker(w)
+    setattr(w, state, True)
+    threading.Timer(1.0, gate.set).start()
+    try:
+        w.close()
+        assert not w.wt.thread.isRunning()
+    finally:
+        _finish_stuck(w, gate)
+
+
+def test_model_download_rejects_truncated_body(monkeypatch, tmp_path):
+    """モデルのダウンロード：期限を付けて開き，応答の長さに足りなければ置き換えない（今のファイルを残す）."""
+    import io
+    import urllib.error
+    from motionlandmarker import detectors
+
+    calls = []
+
+    class Resp(io.BytesIO):
+        def __init__(self, body, length):
+            super().__init__(body)
+            self.headers = {"Content-Length": str(length)}
+
+    def fake_urlopen(url, timeout=None):
+        calls.append(timeout)
+        return Resp(*bodies.pop(0))
+
+    monkeypatch.setattr(detectors.urllib.request, "urlopen", fake_urlopen)
+    target = tmp_path / "holistic_landmarker.task"
+    target.write_bytes(b"old")
+    bodies = [(b"abc", 10)]
+    with pytest.raises(urllib.error.ContentTooShortError):
+        detectors._download("holistic_landmarker.task", target)
+    assert target.read_bytes() == b"old" and not (tmp_path / "holistic_landmarker.task.part").exists()
+    bodies = [(b"new-model", 9)]
+    detectors._download("holistic_landmarker.task", target)
+    assert target.read_bytes() == b"new-model"
+    assert calls and all(t is not None and t > 0 for t in calls)

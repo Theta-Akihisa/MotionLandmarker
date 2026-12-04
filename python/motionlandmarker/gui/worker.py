@@ -133,7 +133,8 @@ class Worker(QObject):
 class WorkerThread:
     """Worker を別スレッドで動かすための入れ物."""
 
-    STOP_TIMEOUT_MS = 60000
+    STOP_TIMEOUT_MS = 60000          # 録画・動画の処理の書き出しを閉じるのを待つ
+    SHORT_STOP_TIMEOUT_MS = 5000     # 保存するものが無いとき（推論やモデルの読み込みの途中なら待たずに終える）
     _unfinished: list["WorkerThread"] = []   # 終了を待ちきれなかったもの（動いている QThread を破棄しないように持っておく）
 
     def __init__(self):
