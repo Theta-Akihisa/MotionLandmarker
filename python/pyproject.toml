@@ -18,9 +18,12 @@ dependencies = [
 ]
 
 [tool.uv]
-# mediapipe の opencv-contrib-python への依存を無効化する（常に偽のマーカーに置き換える）
+# mediapipe の opencv-contrib-python と ultralytics（extra multi）の opencv-python への依存を無効化する
+# （常に偽のマーカーに置き換える）．どちらかが入ると同じ cv2/ に別の版が重なり，読み込まれる cv2 がそちらになる
 override-dependencies = [
     "opencv-contrib-python; sys_platform == 'never'",
+    "opencv-python; sys_platform == 'never'",
+    "opencv-python-headless; sys_platform == 'never'",
 ]
 
 [project.optional-dependencies]

@@ -34,6 +34,23 @@ uv run motionlandmarker doctor
 OS，各ライブラリの版，モデルの置き場所，使える動画コーデック（avc1 / mp4v），認識しているカメラの一覧を表示します．
 Windows で問題が起きたときは，最初にこの出力を確認してください．
 
+### OpenCV（cv2）は 1 系統だけ入れる
+
+cv2 は `opencv-contrib-python-headless`（4.x 系）だけを使います．mediapipe が要求する `opencv-contrib-python` と，
+Ultralytics（`--extra multi`）が要求する `opencv-python` は `pyproject.toml` の `override-dependencies` で外しています
+（非 headless の版は Qt を同梱して PySide6 と衝突し，別の cv2 と同時に入ると同じ `cv2/` のファイルを奪い合って，
+版の違う cv2 が黙って読み込まれたり，Windows で DLL が競合したりします）．
+
+以前の版（`opencv-python` を外す前）で `uv sync --extra multi` した環境には `opencv-python` も入っています．
+更新後の `uv sync` が `opencv-python` を取り除く際に共有している `cv2/` のファイルまで消し，
+`import cv2` が失敗する（`module 'cv2' has no attribute ...`）ことがあります．その場合は一度だけ次を実行してください
+（`--extra` は普段使っているものに合わせます）．
+
+```bash
+uv sync --extra multi --extra depth --reinstall-package opencv-contrib-python-headless
+uv run python -c "import cv2; print(cv2.__version__)"   # 4.x と表示されれば直っています
+```
+
 ### 動画ファイルを GUI 無しで処理する
 
 ```bash
