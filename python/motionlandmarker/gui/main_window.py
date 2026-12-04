@@ -703,6 +703,8 @@ class MainWindow(QMainWindow):
             self.camera.resume()
 
     def _on_camera_error(self, msg: str):
+        # 止まったカメラ（占有・スリープ復帰など）は，次の選択・一覧の変化で同じカメラでも開き直す
+        self._opened_camera_id = None
         self.video.message = f"カメラのエラー: {msg}\n別のカメラを選ぶか，Windows の設定 > プライバシーとセキュリティ > カメラ でデスクトップアプリの許可を確認してください"
         self.video.update()
         self.msg_label.setText(f"カメラ: {msg}")

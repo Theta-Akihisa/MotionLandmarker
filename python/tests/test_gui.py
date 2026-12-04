@@ -478,6 +478,24 @@ def test_device_list_change_does_not_reopen_same_camera(window, monkeypatch):
     _with_devices(monkeypatch, w, [])
 
 
+def test_camera_error_reopens_same_camera_on_next_change(window, monkeypatch):
+    """開いているカメラがエラーで止まったら，一覧が変わったとき・選び直したときに同じカメラでも開き直す."""
+    w = window
+    cam = _FakeCamera()
+    monkeypatch.setattr(w, "camera", cam)
+    a, b = _Dev(b"a"), _Dev(b"b")
+    _with_devices(monkeypatch, w, [a])
+    w._on_camera_error("busy")
+    _with_devices(monkeypatch, w, [a, b])               # 一覧の変化（スリープ復帰など）
+    assert cam.log == [("select", b"a"), ("select", b"a")]
+    _with_devices(monkeypatch, w, [a])                  # 開き直した後は，一覧が変わっても開き直さない
+    assert cam.log == [("select", b"a"), ("select", b"a")]
+    w._on_camera_error("busy")
+    w._on_camera_selected(0)                            # 同じカメラを選び直した
+    assert cam.log[-1] == ("select", b"a") and len(cam.log) == 3
+    _with_devices(monkeypatch, w, [])
+
+
 @pytest.mark.parametrize("busy", ["playback", "import"])
 def test_camera_not_started_while_playing_or_importing(window, monkeypatch, busy):
     """再生中・動画の処理中はカメラの一覧が変わっても・別のカメラを選んでもカメラを動かさず，表示も変えない．
