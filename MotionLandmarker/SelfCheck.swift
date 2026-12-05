@@ -122,6 +122,15 @@ nonisolated enum SelfCheck {
         _ = full.assign([(1, box(0.15)), (2, box(0.3)), (3, box(0.45)), (5, box(0.75))], timestampMs: 100)
         check(full.assign([(1, box(0.15)), (2, box(0.3)), (3, box(0.45)), (5, box(0.75)), (6, box(0.6))],
                           timestampMs: 200) == [1, 2, 3, 5, 4], "空きが無いときだけ最も長く見えていない番号を回す")
+        // 同じ時刻で並んだら先に番号を受け取った方を回す（Python 版の dict の挿入順と同じ。実行ごとに変わらない）
+        var tie = PersonSlotAssigner()
+        _ = tie.assign((1...5).map { (Int?($0), Optional(box(Double($0) * 0.15))) }, timestampMs: 0)
+        _ = tie.assign([(1, box(0.15)), (2, box(0.3)), (4, box(0.6)), (5, box(0.75))], timestampMs: 2900)
+        check(tie.assign([(1, box(0.15)), (2, box(0.3)), (4, box(0.6)), (5, box(0.75)), (7, box(0.45))],
+                         timestampMs: 3200) == [1, 2, 4, 5, 3], "予約期間を過ぎた番号 3 を新しい人に渡す")
+        _ = tie.assign([(1, box(0.15)), (2, box(0.3)), (4, box(0.6))], timestampMs: 3300)
+        check(tie.assign([(1, box(0.15)), (2, box(0.3)), (4, box(0.6)), (8, box(0.9))], timestampMs: 3400) == [1, 2, 4, 5],
+              "最後に見えた時刻が同じなら先に番号を受け取った方（5）を回す")
         var back = PersonSlotAssigner()
         _ = back.assign([(7, box(0.1))], timestampMs: 1000)
         check(back.assign([(8, box(0.1))], timestampMs: 10) == [1], "時刻が戻ったら割り当てをやり直す")

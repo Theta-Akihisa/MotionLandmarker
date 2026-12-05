@@ -114,16 +114,20 @@ nonisolated struct PersonSlotAssigner: Sendable {
         var trackID: Int
         var lastSeenMs: Int
         var bbox: CGRect?
+        /// 番号を受け取った順（同じ時刻で並んだときに Python 版の dict の挿入順と同じものを選ぶため）
+        var order: Int
     }
     /// 人物番号 → 持ち主
     private var owners: [Int: Owner] = [:]
     private var lastMs: Int?
+    private var nextOrder = 0
 
     init() {}
 
     mutating func reset() {
         owners.removeAll()
         lastMs = nil
+        nextOrder = 0
     }
 
     /// 1 フレーム分の人物（追跡 ID と枠）に番号を割り当てる。戻り値は入力と同じ順（番号が無ければ nil）
@@ -148,22 +152,26 @@ nonisolated struct PersonSlotAssigner: Sendable {
             guard let id = p.trackID, !owners.values.contains(where: { $0.trackID == id }) else { continue }
             var slot = (1...PersonTiles.maxPeople).first { owners[$0] == nil }
             if slot == nil {
-                slot = owners.filter { !used.contains($0.key) }.min { $0.value.lastSeenMs < $1.value.lastSeenMs }?.key
+                // 最も長く見えていない番号。同じ時刻なら先に番号を受け取った方（Dictionary の並び順に頼らない）
+                slot = owners.filter { !used.contains($0.key) }
+                    .min { ($0.value.lastSeenMs, $0.value.order) < ($1.value.lastSeenMs, $1.value.order) }?.key
             }
             guard let slot else { continue }
-            owners[slot] = Owner(trackID: id, lastSeenMs: timestampMs, bbox: p.bbox)
+            owners[slot] = Owner(trackID: id, lastSeenMs: timestampMs, bbox: p.bbox, order: nextOrder)
+            nextOrder += 1
             result[i] = slot
             used.insert(slot)
         }
         // 5. 追跡 ID の無い人は直前の枠との重なりで当てる
         for (i, p) in people.enumerated() where result[i] == nil && p.trackID == nil {
             guard let box = p.bbox else { continue }
-            let best = owners.filter { !used.contains($0.key) }
+            let candidates: [(slot: Int, iou: CGFloat)] = owners.filter { !used.contains($0.key) }
                 .compactMap { slot, o in o.bbox.map { (slot, PersonTiles.iou($0, box)) } }
-                .max { $0.1 < $1.1 }
-            guard let best, best.1 >= minIoU else { continue }
-            result[i] = best.0
-            used.insert(best.0)
+            // 同じ重なりなら小さい番号（Dictionary の並び順に頼らない）
+            let best = candidates.max { a, b in a.iou != b.iou ? a.iou < b.iou : a.slot > b.slot }
+            guard let best, best.iou >= minIoU else { continue }
+            result[i] = best.slot
+            used.insert(best.slot)
         }
         for (i, slot) in result.enumerated() {
             guard let slot else { continue }
