@@ -275,6 +275,18 @@ Release 構成でビルドし，カメラのエンタイトルメントを付け
 `v` で始まるタグを push すると，GitHub Actions（`.github/workflows/release.yml`，macOS 26 ランナー）が
 `scripts/release.sh` を実行し，できた zip を GitHub Releases に添付します．
 
+版数は次の 4 か所を同じ値（例：`1.2.3`）にそろえます．タグ名（`v` を除く）は zip のファイル名にだけ使われ，
+これらの版数は自動では変わらないので，タグを打つ前に更新してコミットしてください．
+
+| 対象 | 場所 |
+|---|---|
+| Swift 版のアプリ | Xcode の `MARKETING_VERSION`（`MotionLandmarker.xcodeproj/project.pbxproj` の 2 か所） |
+| サイドカー | `landmarker/pyproject.toml` の `version` |
+| Python 単体版 | `python/pyproject.toml` の `version` と `python/motionlandmarker/__init__.py` の `__version__` |
+
+`pyproject.toml` を変えたら，それぞれのディレクトリで `uv lock` を実行して `uv.lock` も更新します
+（依存関係の版は変わらず，本体の版数の行だけが変わります）．
+
 ```bash
 git tag v1.2.3
 ```
@@ -282,9 +294,6 @@ git tag v1.2.3
 ```bash
 git push origin v1.2.3
 ```
-
-タグ名（`v` を除く）は zip のファイル名にだけ使われます．アプリの版数（`MARKETING_VERSION`）は
-変わらないので，必要なら Xcode で先に更新してからタグを打ってください．
 
 ### 配布版のインストール（利用者向け）
 
