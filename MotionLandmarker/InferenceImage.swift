@@ -157,11 +157,16 @@ nonisolated enum InferenceImage {
                        rotation: rotation)
     }
 
-    /// 4:2:0 の YCbCr（Y・Cb・Cr の 3 面．Cb と Cr の面は 1 行のバイト数が同じ）→ BT.601 で RGB にした推論用の画像
+    /// 4:2:0 の YCbCr（Y・Cb・Cr の 3 面．Cb と Cr の面は 1 行のバイト数が同じ）→ BT.601 で RGB にした推論用の画像。
+    /// 整数倍の縮小で使える大きさ（integerScale）なら整数だけで作る（バイト列は同じ．allowsInteger は SelfCheck で比べる用）
     static func payload(luma: UnsafePointer<UInt8>, lumaRowBytes: Int, cb cbPlane: UnsafePointer<UInt8>,
                         cr crPlane: UnsafePointer<UInt8>, chromaRowBytes: Int,
                         width w: Int, height h: Int, fullRange: Bool, outWidth: Int,
-                        rotation: VideoRotation = .none) -> InferencePayload? {
+                        rotation: VideoRotation = .none, allowsInteger: Bool = true) -> InferencePayload? {
+        if allowsInteger, let k = integerScale(width: w, height: h, outWidth: outWidth, lumaRowBytes: lumaRowBytes,
+                                               chromaRowBytes: chromaRowBytes, rotation: rotation) {
+            return integerPayload(luma: luma, cb: cbPlane, cr: crPlane, width: w, height: h, fullRange: fullRange, scale: k)
+        }
         let table = fullRange ? swscaleFull : swscaleLimited
         let cw = (w + 1) / 2
         let yRow = UnsafeMutablePointer<Float>.allocate(capacity: w)
@@ -211,6 +216,103 @@ nonisolated enum InferenceImage {
                 }
             }
         }
+    }
+
+    /// 整数だけで作る経路（integerPayload）を使える縮小の倍率（使えなければ nil）。
+    /// 下の経路（float で重みを掛けて足し，0.5 を足して切り捨てる）と全バイトが同じになる場合だけ：
+    ///  - 倍率 k は 2〜5（幅・高さとも k で割り切れ，出力の高さが scaledHeight と同じ）。k = 2, 4 は重み 1/k が float で
+    ///    正確なので和も正確，k = 3, 5 は平均の端数がちょうど 0.5 にならない（k² が奇数）ので float の誤差で丸めが変わらない。
+    ///    k = 6 など（偶数で 2 の冪でない）は端数 0.5 が出て float の誤差で丸めが変わる（試作で 85 バイト違った）
+    ///  - 幅・高さが偶数（奇数の動画は最後の列・行の扱い（missingOddEdges）が要る），行に詰め物が無い，回転なし
+    static func integerScale(width w: Int, height h: Int, outWidth dw: Int, lumaRowBytes: Int, chromaRowBytes: Int,
+                             rotation: VideoRotation) -> Int? {
+        guard rotation == .none, dw > 0, w % 2 == 0, h % 2 == 0, lumaRowBytes == w, chromaRowBytes == w / 2,
+              w % dw == 0 else { return nil }
+        let k = w / dw
+        guard (2...5).contains(k), h % k == 0, scaledHeight(width: w, height: h, to: dw) == h / k else { return nil }
+        return k
+    }
+
+    /// swscale の変換表（SwscaleTable）を整数で引く形：チャンネルの値は min(255, max(0, (Y·cy + offset·cy + bias) >> 16))。
+    /// SwscaleTable.luma[i] は (yb + i·cy + 0x8000) >> 16 を 0〜255 に収めたもの（i の外では端の値と同じ 0 / 255）なので，
+    /// 表の位置 Y + offset で引いた値と同じになる
+    struct IntegerTable: Sendable {
+        let cy: Int32, bias: Int32
+        let b: [Int32], gU: [Int32], gV: [Int32], r: [Int32]
+
+        init(_ t: SwscaleTable, fullRange: Bool) {
+            var cy: Int64 = 1 << 16, oy: Int64 = 0
+            if !fullRange { cy = cy * 255 / 219; oy = 16 << 16 }
+            self.cy = Int32(cy)
+            bias = Int32(-(384 << 16) - 512 * cy - oy + 0x8000)
+            b = t.b.map { Int32($0) }; gU = t.gU.map { Int32($0) }; gV = t.gV.map { Int32($0) }; r = t.r.map { Int32($0) }
+        }
+    }
+
+    static let integerLimited = IntegerTable(swscaleLimited, fullRange: false)
+    static let integerFull = IntegerTable(swscaleFull, fullRange: true)
+
+    /// 4:2:0 の YCbCr を整数だけで BT.601 の RGB にし，k × k の画素の平均（四捨五入．0.5 は切り上げ）で縮小して
+    /// 24 bit の BMP にする（integerScale が k を返した大きさだけ．行に詰め物は無い）
+    static func integerPayload(luma: UnsafePointer<UInt8>, cb cbPlane: UnsafePointer<UInt8>, cr crPlane: UnsafePointer<UInt8>,
+                               width w: Int, height h: Int, fullRange: Bool, scale k: Int) -> InferencePayload {
+        let t = fullRange ? integerFull : integerLimited
+        let dw = w / k, dh = h / k, cw = w / 2
+        let stride = (dw * 3 + 3) & ~3
+        let area = Int32(k * k)
+        let offB = UnsafeMutablePointer<Int32>.allocate(capacity: w)
+        let offG = UnsafeMutablePointer<Int32>.allocate(capacity: w)
+        let offR = UnsafeMutablePointer<Int32>.allocate(capacity: w)
+        let acc = UnsafeMutablePointer<Int32>.allocate(capacity: 3 * w)
+        defer { [offB, offG, offR, acc].forEach { $0.deallocate() } }
+        var data = Data(count: 54 + stride * dh)
+        data.withUnsafeMutableBytes { raw in
+            let out = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            writeBMPHeader(out, width: dw, height: dh, stride: stride)
+            t.b.withUnsafeBufferPointer { tb in t.gU.withUnsafeBufferPointer { tgu in
+            t.gV.withUnsafeBufferPointer { tgv in t.r.withUnsafeBufferPointer { tr in
+                let cy = t.cy, bias = t.bias
+                var chromaRow = -1
+                for oy in 0..<dh {
+                    acc.update(repeating: 0, count: 3 * w)
+                    for sy in (oy * k)..<(oy * k + k) {
+                        if sy / 2 != chromaRow {
+                            // 色差は最近傍で拡大する（2 画素で同じ値）
+                            chromaRow = sy / 2
+                            let cb = cbPlane + chromaRow * cw, cr = crPlane + chromaRow * cw
+                            for c in 0..<cw {
+                                let u = Int(cb[c]), v = Int(cr[c])
+                                let ob = tb[u] &* cy &+ bias
+                                let og = (tgu[u] &+ tgv[v]) &* cy &+ bias
+                                let or = tr[v] &* cy &+ bias
+                                offB[2 * c] = ob; offB[2 * c + 1] = ob
+                                offG[2 * c] = og; offG[2 * c + 1] = og
+                                offR[2 * c] = or; offR[2 * c + 1] = or
+                            }
+                        }
+                        let yr = luma + sy * w
+                        let aB = acc, aG = acc + w, aR = acc + 2 * w
+                        for x in 0..<w {
+                            let yy = Int32(yr[x]) &* cy
+                            aB[x] &+= min(255, max(0, (yy &+ offB[x]) >> 16))
+                            aG[x] &+= min(255, max(0, (yy &+ offG[x]) >> 16))
+                            aR[x] &+= min(255, max(0, (yy &+ offR[x]) >> 16))
+                        }
+                    }
+                    // BMP の行（下から上）に B, G, R の順で書く
+                    let row = out + 54 + (dh - 1 - oy) * stride
+                    for c in 0..<3 {
+                        let a = acc + c * w
+                        for x in 0..<dw {
+                            var sum: Int32 = 0
+                            for j in 0..<k { sum &+= a[x * k + j] }
+                            row[3 * x + c] = UInt8((2 &* sum &+ area) / (2 &* area))
+                        }
+                    }
+                }
+            }}}}
+        }
+        return InferencePayload(data: data, width: dw, height: dh)
     }
 
     /// 幅・高さが奇数の動画で，VideoToolbox が y420 / f420 に書かなかった（0 のまま返した）最後の列・最後の行。

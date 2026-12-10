@@ -449,10 +449,60 @@ nonisolated enum SelfCheck {
         check(VideoImporter.reopensWithoutYUV(sent: 0, hasYUV: true) && VideoImporter.reopensWithoutYUV(sent: 1, hasYUV: true)
               && !VideoImporter.reopensWithoutYUV(sent: 2, hasYUV: true) && !VideoImporter.reopensWithoutYUV(sent: 0, hasYUV: false),
               "動画の読み出し：YCbCr の出力が最初のフレームの頃に失敗したら YCbCr なしで開き直す（その後の失敗や YCbCr なしでは開き直さない）")
+        checkIntegerInferenceImage(check)
         let taps = InferenceImage.areaTaps(source: 1542, destination: 640)
         check(taps.count == 640 && taps.allSatisfy { abs($0.reduce(0) { $0 + $1.weight } - 1) < 1e-5 }
               && taps.first?.first?.index == 0 && taps.last?.last?.index == 1541,
               "推論用の画像：縮小の重みは出力の画素ごとに和が 1 で，元の画像の端から端までを覆う")
+    }
+
+    /// 推論用の画像の整数だけの経路（integerPayload）：使う大きさ・倍率の判定と，下の経路（float）と全バイトが同じこと
+    private static func checkIntegerInferenceImage(_ check: (Bool, String) -> Void) {
+        func scale(_ w: Int, _ h: Int, _ dw: Int, rowBytes: Int? = nil, chroma: Int? = nil, rotation: VideoRotation = .none) -> Int? {
+            InferenceImage.integerScale(width: w, height: h, outWidth: dw, lumaRowBytes: rowBytes ?? w,
+                                        chromaRowBytes: chroma ?? w / 2, rotation: rotation)
+        }
+        check(scale(1280, 720, 640) == 2 && scale(1920, 1080, 640) == 3 && scale(2560, 1440, 640) == 4
+              && scale(3200, 1800, 640) == 5,
+              "推論用の画像：整数倍（2〜5）の縮小は整数だけの経路")
+        check(scale(3840, 2160, 640) == nil && scale(640, 360, 640) == nil && scale(1542, 868, 640) == nil
+              && scale(1920, 1081, 640) == nil && scale(1300, 720, 640) == nil
+              && scale(1280, 720, 640, rowBytes: 1344, chroma: 672) == nil && scale(1280, 720, 640, chroma: 704) == nil
+              && scale(1280, 720, 640, rotation: .clockwise90) == nil && scale(1920, 1082, 640) == nil,
+              "推論用の画像：6 倍・等倍・整数倍でない・奇数の大きさ・行の詰め物・回転・高さが割り切れないときは従来の経路")
+        let lt = InferenceImage.swscaleLimited, ft = InferenceImage.swscaleFull
+        check(lt.luma.first == 0 && lt.luma.last == 255 && ft.luma.first == 0 && ft.luma.last == 255,
+              "推論用の画像：swscale の変換表の端は 0 と 255（整数の経路で表の外を 0〜255 に収めるのと同じ）")
+        // 乱数（全範囲．表の外に出る組み合わせを含む）と，なめらかな画像＋小さな雑音（平均の端数が 0.5 に近い値が出やすい）
+        var seed: UInt64 = 0x5eed
+        func rnd() -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) }
+        var allSame = true
+        var cases = 0
+        for (w, h, k) in [(64, 36, 2), (96, 54, 3), (128, 72, 4), (160, 90, 5), (60, 30, 2), (90, 60, 3), (200, 50, 5)] {
+            for full in [false, true] {
+                for smooth in [false, true] {
+                    let cw = w / 2, ch = h / 2
+                    let l = (0..<(w * h)).map { i in
+                        smooth ? UInt8(clamping: 30 + (i % w) * 190 / w + (i / w) % 7 + rnd() % 3) : UInt8(rnd() & 255)
+                    }
+                    let cb = (0..<(cw * ch)).map { _ in smooth ? UInt8(118 + rnd() % 6) : UInt8(rnd() & 255) }
+                    let cr = (0..<(cw * ch)).map { _ in smooth ? UInt8(128 + rnd() % 6) : UInt8(rnd() & 255) }
+                    let (a, b) = l.withUnsafeBufferPointer { lp in cb.withUnsafeBufferPointer { bp in cr.withUnsafeBufferPointer { rp in
+                        func make(_ integer: Bool) -> InferencePayload? {
+                            InferenceImage.payload(luma: lp.baseAddress!, lumaRowBytes: w, cb: bp.baseAddress!, cr: rp.baseAddress!,
+                                                   chromaRowBytes: cw, width: w, height: h, fullRange: full, outWidth: w / k,
+                                                   allowsInteger: integer)
+                        }
+                        return (make(true), make(false))
+                    }}}
+                    if scale(w, h, w / k) != k || a == nil || a?.data != b?.data || a?.width != b?.width || a?.height != b?.height {
+                        allSame = false
+                    }
+                    cases += 1
+                }
+            }
+        }
+        check(allSame && cases == 28, "推論用の画像：整数だけの経路は従来の経路と全バイトが同じ（倍率 2〜5，limited / full，乱数となめらかな画像）")
     }
 
     /// サイドカーの応答の扱い：モードの応答と要求の通し番号の照合，読めない・有限でない結果の行
