@@ -225,7 +225,11 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             return (w, heavy)
         }
         let deadline = Self.frameDeadline(fromFile: fromFile, heavy: heavy)
-        guard client.send(jpeg: jpeg, timestampMs: wire, deadline: deadline) else { return nil }
+        guard client.send(jpeg: jpeg, timestampMs: wire, deadline: deadline) else {
+            // 送れなかったフレームは結果が来ないので残さない（キーが一致しない結果に付けないように）
+            withSendState { st in _ = st.pending.removeValue(forKey: wire) }
+            return nil
+        }
         withSendState { st in
             st.lastSentSize = size
             st.expectHeavyFrame = false
@@ -235,10 +239,11 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     private func handleResult(_ result: LandmarkFrame) {
         queue.async { [self] in
-            // 送信時刻で元画像と元のタイムスタンプを引く。見つからなければ最新のものを使う
+            // 送信時刻で元画像と元のタイムスタンプを引く。見つからなければ，カメラのフレームは最新のものを使う。
+            // 動画ファイルのフレームは最も古いもの（結果は送った順に来る．推論と重ねると次のフレームも pending にあるので，
+            // 最新を引くと次のフレームの画像・時刻を付けてしまう）
             let entry = withSendState { st in
-                st.pending.removeValue(forKey: result.timestampMs)
-                    ?? st.pending.keys.max().flatMap { st.pending.removeValue(forKey: $0) }
+                st.pending.removeValue(forKey: result.timestampMs) ?? st.fallbackEntry()
             }
             var frame = result
             if let entry { frame.timestampMs = entry.originalMs }
@@ -492,7 +497,7 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 }
 
 /// サイドカーへの送信の状態（LandmarkPipeline の sendLock で守る）
-nonisolated private struct SendState {
+nonisolated struct SendState {
     /// サイドカーは単調増加のタイムスタンプを要求する。カメラと動画ファイルで時刻の基準が違うため，
     /// 送信時刻には必要に応じてオフセットを足し，結果を受け取るときに元の時刻へ戻す。
     var wireOffset = 0
@@ -503,6 +508,13 @@ nonisolated private struct SendState {
     var lastSentSize: (width: Int, height: Int)?
     /// 次のフレームが重い（モードの切り替え・検出器の作り直しの直後）か
     var expectHeavyFrame = true
+
+    /// 結果の時刻が送ったどのフレームとも一致しないときに使うフレーム（取り出す）：最も古いものが動画ファイルのフレームなら
+    /// それ（送った順に結果が来る），そうでなければ（カメラ）以前どおり最新のもの
+    mutating func fallbackEntry() -> (image: CGImage, originalMs: Int, fromFile: Bool)? {
+        guard let oldest = pending.keys.min(), let newest = pending.keys.max() else { return nil }
+        return pending.removeValue(forKey: pending[oldest]?.fromFile == true ? oldest : newest)
+    }
 }
 
 /// 検出器の作り直しの要求の通し番号。画面のモードの切り替えの番号（0 以上）と重ならないよう負の数にする

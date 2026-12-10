@@ -507,6 +507,21 @@ nonisolated enum SelfCheck {
 
     /// サイドカーの応答の扱い：モードの応答と要求の通し番号の照合，読めない・有限でない結果の行
     private static func checkSidecarReplies(_ check: (Bool, String) -> Void) {
+        // 結果の時刻が一致しないとき：動画ファイルのフレームは最も古いもの（推論と重ねると次のフレームも残っている），
+        // カメラは以前どおり最新のもの
+        if let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+           let img = ctx.makeImage() {
+            var file = SendState()
+            file.pending = [10: (img, 100, true), 20: (img, 200, true)]
+            var camera = SendState()
+            camera.pending = [10: (img, 100, false), 20: (img, 200, false)]
+            var empty = SendState()
+            check(file.fallbackEntry()?.originalMs == 100 && file.pending.keys.sorted() == [20]
+                  && camera.fallbackEntry()?.originalMs == 200 && camera.pending.keys.sorted() == [10]
+                  && empty.fallbackEntry() == nil,
+                  "結果の時刻が一致しないとき：動画ファイルのフレームは最も古いもの，カメラは最新のものを使う")
+        }
         // 送った順に応答が来る。最後の要求への応答だけを採用する
         var order = ControlReplyOrder()
         order.didSend(1)
