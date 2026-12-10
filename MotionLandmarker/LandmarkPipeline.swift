@@ -75,16 +75,16 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private var depthConfig = DepthConfig()
     private let client: LandmarkerClient
     private var recorder: LandmarkRecorder?
-    /// サイドカーへ送った時刻（単調増加）→ (元画像, 元のタイムスタンプ, 動画ファイルのフレームか)
-    private var pending: [Int: (image: CGImage, originalMs: Int, fromFile: Bool)] = [:]
+    /// 送信の状態（送信時刻・送ったフレーム・重いフレームの見込み）。送る側（カメラ・動画の処理のスレッド）と
+    /// 結果の処理（queue）とサイドカーの読み取り（モードの応答）から触るので，queue ではなくロックで守る
+    /// （動画の処理で，前のフレームの描画・録画が queue で進んでいる間に次のフレームを送れるように）。
+    /// ロックを持ったまま送信・queue・コールバックを呼ばない
+    private let sendLock = NSLock()
+    private var sendState = SendState()
     private var previousFrame: LandmarkFrame?
     private var frameSize = CGSize(width: 1280, height: 720)
     private var drawOptions = DrawOptions()
     private var liveStyle = LiveStyle.overlay
-    /// サイドカーは単調増加のタイムスタンプを要求する。カメラと動画ファイルで時刻の基準が違うため，
-    /// 送信時刻には必要に応じてオフセットを足し，結果を受け取るときに元の時刻へ戻す。
-    private var wireOffset = 0
-    private var lastWire = -1
     /// true のあいだカメラのフレームを捨てる（動画ファイルの処理中）
     private var cameraPaused = false
     /// 人数モード（サイドカーのモード．1: 1 人，2: 複数人）。複数人のときだけ人物番号・タイル・人物ごとの指標を作る
@@ -101,10 +101,6 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private var previousBySlot: [Int: LandmarkFrame] = [:]
     /// 人物タイルの数 → 表示のマスの縦横比（画面側が映像エリアの大きさから計算して渡す．無ければ既定値）
     private var tileAspects: [Int: CGFloat] = [:]
-    /// 最後にサイドカーへ送った画像の大きさ（変わるとサイドカーは検出器を作り直すので，次の 1 フレームは重い）
-    private var lastSentSize: (width: Int, height: Int)?
-    /// 次のフレームが重い（モードの切り替え・検出器の作り直しの直後）か
-    private var expectHeavyFrame = true
 
     init(client: LandmarkerClient) {
         self.client = client
@@ -165,12 +161,21 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// （478×270 の動画で 1 人モードの選ぶ人が 22/82 フレーム，distance_m が 0.87 倍違っていた）
     static func fileInferenceWidth(sourceWidth: Int) -> Int { min(inferenceWidth, max(1, sourceWidth)) }
 
-    /// 動画ファイルのフレームを送る（呼び出し側で 1 フレームずつ完了を待つこと）。
-    /// pb は書き出す動画・表示に使う画像，payload はサイドカーへ送る推論用の画像（InferenceImage．Python 版に揃えたもの）。
+    /// 動画ファイルのフレームを送る（呼び出し側で，前のフレームの結果を受け取ってから送ること．VideoImporter）。
+    /// image は書き出す動画・表示に使う画像（fileImage で作ったもの．作れなかったら nil で，送らない），
+    /// payload はサイドカーへ送る推論用の画像（InferenceImage．Python 版に揃えたもの）。
     /// 送れたら結果の期限（秒．frameDeadline），送れなければ nil
-    func handleFileFrame(_ pb: CVPixelBuffer, _ ms: Int, payload: InferencePayload) -> TimeInterval? {
-        submit(pb, originalMs: ms, fromFile: true, payload: payload)
+    func handleFileFrame(image: CGImage?, _ ms: Int, payload: InferencePayload) -> TimeInterval? {
+        guard let image else { return nil }
+        return submit(image: image, originalMs: ms, fromFile: true, payload: payload)
     }
+
+    /// 動画ファイルのフレームの書き出す動画・表示に使う画像（画素をコピーする．FrameEncoder.cgImage）。
+    /// 前のフレームの推論中に先に作っておくため，handleFileFrame と分けている
+    static func fileImage(_ pb: CVPixelBuffer) -> CGImage? { FrameEncoder.cgImage(from: pb) }
+
+    /// 推論中（送ったフレームの結果・制御メッセージの応答待ち）か。準備ができていない・終了したサイドカーでは false
+    var isInferenceBusy: Bool { client.isReady && client.isBusy }
 
     /// サイドカーが動いているか（終了していれば false）
     var isSidecarRunning: Bool { client.isRunning }
@@ -180,10 +185,16 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     /// 送れたら結果の期限（秒），送れなければ nil
     @discardableResult
-    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool,
-                        payload: InferencePayload? = nil) -> TimeInterval? {
+    private func submit(_ pb: CVPixelBuffer, originalMs: Int, fromFile: Bool) -> TimeInterval? {
         guard client.isReady, !client.isBusy else { return nil }
         guard let image = FrameEncoder.cgImage(from: pb) else { return nil }
+        return submit(image: image, originalMs: originalMs, fromFile: fromFile, payload: nil)
+    }
+
+    /// 送れたら結果の期限（秒），送れなければ nil
+    private func submit(image: CGImage, originalMs: Int, fromFile: Bool,
+                        payload: InferencePayload?) -> TimeInterval? {
+        guard client.isReady, !client.isBusy else { return nil }
         let jpeg: Data
         let size: (width: Int, height: Int)
         if let payload {
@@ -199,25 +210,25 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
             jpeg = encoded
             size = (Self.inferenceWidth, FrameEncoder.scaledHeight(image, width: Self.inferenceWidth))
         }
-        let (wire, heavy): (Int, Bool) = queue.sync {
-            let heavy = expectHeavyFrame || lastSentSize.map { $0 != size } ?? true
-            var w = originalMs + wireOffset
-            if w <= lastWire {
-                wireOffset = lastWire + 1 - originalMs
-                w = originalMs + wireOffset
+        let (wire, heavy): (Int, Bool) = withSendState { st in
+            let heavy = st.expectHeavyFrame || st.lastSentSize.map { $0 != size } ?? true
+            var w = originalMs + st.wireOffset
+            if w <= st.lastWire {
+                st.wireOffset = st.lastWire + 1 - originalMs
+                w = originalMs + st.wireOffset
             }
-            lastWire = w
-            pending[w] = (image, originalMs, fromFile)
-            if pending.count > 4 {
-                for k in pending.keys.sorted().dropLast(4) { pending[k] = nil }
+            st.lastWire = w
+            st.pending[w] = (image, originalMs, fromFile)
+            if st.pending.count > 4 {
+                for k in st.pending.keys.sorted().dropLast(4) { st.pending[k] = nil }
             }
             return (w, heavy)
         }
         let deadline = Self.frameDeadline(fromFile: fromFile, heavy: heavy)
         guard client.send(jpeg: jpeg, timestampMs: wire, deadline: deadline) else { return nil }
-        queue.sync {
-            lastSentSize = size
-            expectHeavyFrame = false
+        withSendState { st in
+            st.lastSentSize = size
+            st.expectHeavyFrame = false
         }
         return deadline
     }
@@ -225,8 +236,10 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private func handleResult(_ result: LandmarkFrame) {
         queue.async { [self] in
             // 送信時刻で元画像と元のタイムスタンプを引く。見つからなければ最新のものを使う
-            let entry = pending.removeValue(forKey: result.timestampMs)
-                ?? pending.keys.max().flatMap { pending.removeValue(forKey: $0) }
+            let entry = withSendState { st in
+                st.pending.removeValue(forKey: result.timestampMs)
+                    ?? st.pending.keys.max().flatMap { st.pending.removeValue(forKey: $0) }
+            }
             var frame = result
             if let entry { frame.timestampMs = entry.originalMs }
             let background = entry?.image
@@ -297,9 +310,16 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         return out
     }
 
-    func startRecording(outputRoot: URL, stem: String, multiPerson: Bool = false) throws {
+    private func withSendState<T>(_ body: (inout SendState) -> T) -> T {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return body(&sendState)
+    }
+
+    /// waitsForEncoder：動画ファイルの処理（エンコーダが受け付けるまで待ち，フレームを捨てない．LandmarkRecorder）
+    func startRecording(outputRoot: URL, stem: String, multiPerson: Bool = false, waitsForEncoder: Bool = false) throws {
         try queue.sync {
-            recorder = try LandmarkRecorder(outputRoot: outputRoot, stem: stem, size: frameSize, multiPerson: multiPerson)
+            recorder = try LandmarkRecorder(outputRoot: outputRoot, stem: stem, size: frameSize, multiPerson: multiPerson,
+                                            waitsForEncoder: waitsForEncoder)
         }
     }
 
@@ -336,11 +356,13 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         }) {
             waiter.reply(error: error)
         }
+        // 新しい検出器の最初のフレームは重い（YOLO の初回の推論など）。推論中の解除（LandmarkerClient.finish）より前に
+        // ここで立てる（次のフレームを送る側は queue を待たずに送信の状態を読むため）
+        if mode == 1 || mode == 2 { withSendState { $0.expectHeavyFrame = true } }
         // サイドカーの今のモードに合わせる（切り替えられなかったときは元のモードが返る）。応答までフレームは送らないので，
         // ここで速度の基準と人物番号を捨てても取りこぼしは無い
         queue.async { [self] in
             guard mode == 1 || mode == 2 else { return }
-            expectHeavyFrame = true     // 新しい検出器の最初のフレームは重い（YOLO の初回の推論など）
             previousFrame = nil
             personMode = mode
             resetPeople()
@@ -467,6 +489,20 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
         }
         return true
     }
+}
+
+/// サイドカーへの送信の状態（LandmarkPipeline の sendLock で守る）
+nonisolated private struct SendState {
+    /// サイドカーは単調増加のタイムスタンプを要求する。カメラと動画ファイルで時刻の基準が違うため，
+    /// 送信時刻には必要に応じてオフセットを足し，結果を受け取るときに元の時刻へ戻す。
+    var wireOffset = 0
+    var lastWire = -1
+    /// サイドカーへ送った時刻（単調増加）→ (元画像, 元のタイムスタンプ, 動画ファイルのフレームか)
+    var pending: [Int: (image: CGImage, originalMs: Int, fromFile: Bool)] = [:]
+    /// 最後にサイドカーへ送った画像の大きさ（変わるとサイドカーは検出器を作り直すので，次の 1 フレームは重い）
+    var lastSentSize: (width: Int, height: Int)?
+    /// 次のフレームが重い（モードの切り替え・検出器の作り直しの直後）か
+    var expectHeavyFrame = true
 }
 
 /// 検出器の作り直しの要求の通し番号。画面のモードの切り替えの番号（0 以上）と重ならないよう負の数にする

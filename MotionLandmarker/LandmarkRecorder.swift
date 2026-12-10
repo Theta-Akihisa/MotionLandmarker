@@ -58,7 +58,9 @@ nonisolated final class LandmarkRecorder {
     /// エンコーダが受け付けず動画に書けなかったフレーム数（CSV / JSON には残る）
     var skippedVideoFrames: Int { raw.skipped + overlay.skipped + skeleton.skipped }
 
-    init(outputRoot: URL, stem: String, size: CGSize, multiPerson: Bool = false) throws {
+    /// waitsForEncoder：エンコーダが次のフレームを受け付けるまで待つ（動画ファイルの処理．フレームを捨てない）。
+    /// false（カメラの録画）は受け付けないフレームを捨てる（実時間の映像を止めない）
+    init(outputRoot: URL, stem: String, size: CGSize, multiPerson: Bool = false, waitsForEncoder: Bool = false) throws {
         self.stem = stem
         self.size = size
         self.multiPerson = multiPerson
@@ -74,9 +76,9 @@ nonisolated final class LandmarkRecorder {
         rawURL = rawDir.appendingPathComponent("\(stem)_raw.mp4")
         overlayURL = overlayDir.appendingPathComponent("\(stem)_overlay.mp4")
         skeletonURL = skeletonDir.appendingPathComponent("\(stem)_skeleton.mp4")
-        raw = try H264Writer(url: rawURL, size: size)
-        overlay = try H264Writer(url: overlayURL, size: size)
-        skeleton = try H264Writer(url: skeletonURL, size: size)
+        raw = try H264Writer(url: rawURL, size: size, waitsForEncoder: waitsForEncoder)
+        overlay = try H264Writer(url: overlayURL, size: size, waitsForEncoder: waitsForEncoder)
+        skeleton = try H264Writer(url: skeletonURL, size: size, waitsForEncoder: waitsForEncoder)
         csv = try LandmarkCSVWriter(directory: csvDirectory, stem: stem)
         metricsCSV = try MetricsCSVWriter(url: csvDirectory.appendingPathComponent("\(stem)_metrics.csv"))
         jsonFace = try JSONArrayFileWriter(url: jsonDirectory.appendingPathComponent("\(stem)_face.json"))
@@ -178,10 +180,15 @@ nonisolated final class H264Writer: @unchecked Sendable {
     private var started = false
     private var lastTime: CMTime = .invalid
     private(set) var skipped = 0
+    /// エンコーダが受け付けるまで待つか（動画ファイルの処理）。待つのは encoderWaitLimit 秒まで（書き出しが止まったら
+    /// 従来どおり捨てて進む．pipeline の queue を止め続けないように）
+    private let waitsForEncoder: Bool
+    static let encoderWaitLimit: TimeInterval = 2
 
-    init(url: URL, size: CGSize) throws {
+    init(url: URL, size: CGSize, waitsForEncoder: Bool = false) throws {
         self.url = url
         self.size = size
+        self.waitsForEncoder = waitsForEncoder
         try? FileManager.default.removeItem(at: url)
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         input = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -207,6 +214,11 @@ nonisolated final class H264Writer: @unchecked Sendable {
             started = true
         }
         guard lastTime == .invalid || time > lastTime else { skipped += 1; return }
+        if waitsForEncoder, !input.isReadyForMoreMediaData {
+            // 実時間の設定（expectsMediaDataInRealTime）は変えずに（符号化の結果を変えない），受け付けるまで待つ
+            let limit = UptimeDeadline(seconds: Self.encoderWaitLimit)
+            while !input.isReadyForMoreMediaData, writer.status == .writing, !limit.isExpired() { usleep(500) }
+        }
         guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { skipped += 1; return }
         var pb: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)

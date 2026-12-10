@@ -98,6 +98,12 @@ nonisolated enum VideoImporter {
         pipeline.onProcessed = { done.signal() }
         defer { pipeline.onProcessed = nil }
 
+        // 推論と重ねて処理する（出力は 1 フレームずつ待つのと同じ）：
+        //  - フレーム N の推論中に，このスレッドで N+1 を読み出して変換しておく（先読みは 1 フレームだけ．送る順・読む順は
+        //    以前と同じなので，開き直しの判断（送ったフレームの数）と lastSentPTS は変わらない）
+        //  - N の結果を受け取ったら（推論が空いたら）N+1 を送る。N の描画・録画は pipeline の queue で並行に進む
+        //  - 背圧：処理の終わっていないフレームは推論中のものを除いて 1 つまで（N+1 を送る前に N−1 の処理の終わりを待つ）
+        //  - 最初のフレームは処理の終わりを待ってから録画を始める（録画の大きさを決め，記録に含めない）
         var sent = 0
         var recorderStarted = false
         // YCbCr の出力のフレームを BGRA のフレームの時刻に合わせる（一度ずれても読み進めて戻す）
@@ -106,69 +112,133 @@ nonisolated enum VideoImporter {
         /// 最後に送ったフレームの時刻（YCbCr なしで開き直したとき，そこまでのフレームを飛ばす）
         var lastSentPTS: CMTime?
         var resumeAfter: CMTime?
+        /// 処理が終わった（onProcessed）フレームの数。送った順に終わる（pipeline の queue）
+        var processed = 0
+        /// 送ったフレームの番号 → 処理の終わりを待つ期限（処理が終わったら消す）
+        var limits: [Int: UptimeDeadline] = [:]
+
+        /// 処理が終わったフレームを 1 つ数える（進み具合は 1 フレームずつ順に知らせる）
+        func countProcessed() {
+            processed += 1
+            limits[processed] = nil
+            progress(processed, max(total, processed))
+        }
+        /// フレーム k までの処理が終わるのを待つ。短い刻みで待ち，推論中のフレームを待っている間にサイドカーが終了したら失敗，
+        /// 期限（そのフレームの結果の期限＋5 秒．handleFileFrame が返した値）を過ぎたら失敗にする
+        func waitProcessed(through k: Int) throws {
+            while processed < k {
+                if done.wait(timeout: .now() + 0.25) == .success { countProcessed(); continue }
+                let frame = processed + 1
+                // 送ったばかりのフレームより前のフレームは結果を受け取り済み（次を送ったのは推論が空いた後）
+                if frame == sent, !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
+                if limits[frame]?.isExpired() == true { throw ImportError.timeout(frame) }
+            }
+        }
+        /// 送ったフレームの結果を受け取る（推論が空く）のを待つ。中止されたら false。
+        /// 送ったフレームの処理が終わるまではその期限で諦める（終わった後も空かないのは画面の操作の制御メッセージ．
+        /// 以前と同じく期限なしで待つ）。サイドカーが終了したら空いたことになり，送れずに失敗する（sidecarExited）
+        func waitSendable() throws -> Bool {
+            while pipeline.isInferenceBusy {
+                if isCancelled() { return false }
+                if done.wait(timeout: .now() + 0.001) == .success { countProcessed(); continue }
+                if processed < sent, limits[sent]?.isExpired() == true { throw ImportError.timeout(sent) }
+            }
+            return true
+        }
+
+        /// 次に送るフレームを読み出して変換する（送らないフレームは飛ばす）。読み終わり・読み出しの失敗なら end
+        func prepareNext(_ output: AVAssetReaderTrackOutput, _ yuvOutput: AVAssetReaderTrackOutput?) -> Next {
+            while let sb = output.copyNextSampleBuffer() {
+                if isCancelled() { return .cancelled }
+                guard let sourcePB = CMSampleBufferGetImageBuffer(sb) else { continue }
+                let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                // 時刻の無いサンプル（壊れた動画）は飛ばす（時刻から ms を作れない）
+                guard pts.isNumeric else { continue }
+                if let resumeAfter, pts <= resumeAfter { continue }   // 開き直す前に送ったフレーム
+                if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
+                // ms が Int に収まらない時刻（壊れた動画）のサンプルも飛ばす
+                guard let ms = Self.presentationMs(pts) else { continue }
+                // 同じ時刻の YCbCr のフレーム（無ければ BGRA から作る）
+                let yuvPB = yuvOutput.flatMap { o in
+                    aligner.take(pts) {
+                        while let y = o.copyNextSampleBuffer() {
+                            let ypts = CMSampleBufferGetPresentationTimeStamp(y)
+                            if ypts.isNumeric, let ypb = CMSampleBufferGetImageBuffer(y) { return (ypts, ypb) }
+                        }
+                        return nil
+                    }
+                }
+                // 書き出す動画・表示の画像を表示の向きに回す（回さない動画はそのまま）
+                guard let pb = rotation.rotated(sourcePB) else { continue }
+                let width = LandmarkPipeline.fileInferenceWidth(sourceWidth: CVPixelBufferGetWidth(pb))
+                let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width, rotation: rotation) }
+                if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
+                guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
+                return .frame(Prepared(pts: pts, ms: ms, image: LandmarkPipeline.fileImage(pb), payload: payload))
+            }
+            return .end
+        }
+
         do {
             reading: while true {
                 let (reader, output, yuvOutput) = (opened.reader, opened.output, opened.yuvOutput)
-                while let sb = output.copyNextSampleBuffer() {
-                    if isCancelled() { break reading }
-                    guard let sourcePB = CMSampleBufferGetImageBuffer(sb) else { continue }
-                    let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                    // 時刻の無いサンプル（壊れた動画）は飛ばす（時刻から ms を作れない）
-                    guard pts.isNumeric else { continue }
-                    if let resumeAfter, pts <= resumeAfter { continue }   // 開き直す前に送ったフレーム
-                    if isEmptyEditFrame(pts, emptyRanges: info.emptyRanges, frameDuration: frameDuration) { continue }
-                    // ms が Int に収まらない時刻（壊れた動画）のサンプルも飛ばす
-                    guard let ms = Self.presentationMs(pts) else { continue }
-                    // 同じ時刻の YCbCr のフレーム（無ければ BGRA から作る）
-                    let yuvPB = yuvOutput.flatMap { o in
-                        aligner.take(pts) {
-                            while let y = o.copyNextSampleBuffer() {
-                                let ypts = CMSampleBufferGetPresentationTimeStamp(y)
-                                if ypts.isNumeric, let ypb = CMSampleBufferGetImageBuffer(y) { return (ypts, ypb) }
-                            }
-                            return nil
-                        }
+                frames: while true {
+                    // 次のフレームを読み出して変換する（送ったフレームの推論中に進む）
+                    let f: Prepared
+                    switch prepareNext(output, yuvOutput) {
+                    case .frame(let p): f = p
+                    case .end: break frames
+                    case .cancelled: break reading
                     }
-                    // 書き出す動画・表示の画像を表示の向きに回す（回さない動画はそのまま）
-                    guard let pb = rotation.rotated(sourcePB) else { continue }
-                    let width = LandmarkPipeline.fileInferenceWidth(sourceWidth: CVPixelBufferGetWidth(pb))
-                    let yuvPayload = yuvPB.flatMap { InferenceImage.payload(yuv: $0, width: width, rotation: rotation) }
-                    if yuvFormat != nil, yuvPayload == nil { bgraFallbackFrames += 1 }
-                    guard let payload = yuvPayload ?? InferenceImage.payload(bgra: pb, width: width) else { continue }
+                    // 背圧：前の前のフレームの処理（描画・録画）が終わるのを待つ
+                    try waitProcessed(through: sent - 1)
                     // 送れなかったとき：サイドカーが落ちていれば失敗（成功扱いにしない）。推論中と重なっただけ（画面の操作で
                     // 制御メッセージが割り込んだなど）なら，空くのを待って同じフレームを送り直す。何度送っても送れなければ
                     // （画像の変換に失敗したなど）飛ばす
+                    guard try waitSendable() else { break reading }
                     var deadline: TimeInterval?
                     for attempt in 0..<sendAttempts {
                         guard pipeline.waitUntilIdle(isCancelled: isCancelled) else { break }
-                        deadline = pipeline.handleFileFrame(pb, ms, payload: payload)
+                        deadline = pipeline.handleFileFrame(image: f.image, f.ms, payload: f.payload)
                         if deadline != nil { break }
                         if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(sent) }
                         if attempt + 1 < sendAttempts { usleep(20_000) }
                     }
+                    if let deadline {
+                        sent += 1
+                        lastSentPTS = f.pts
+                        // 期限はスリープ中に進まない時計（systemUptime）で測る。サイドカーの期限（LandmarkerClient が止まった
+                        // サイドカーを終了させる）より少しだけ長く待つ
+                        limits[sent] = UptimeDeadline(seconds: deadline + 5)
+                    }
                     if isCancelled() { break reading }
-                    guard let deadline else { continue }
-                    sent += 1
-                    lastSentPTS = pts
-                    try waitProcessed(done, pipeline: pipeline, frame: sent, deadline: deadline)
+                    guard deadline != nil else { continue }
                     if !recorderStarted {
                         // 録画サイズは最初のフレームから決まる（カメラと同じ流れ）。先頭フレームは記録に含めない
-                        do { try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: multiPerson) } catch {
+                        try waitProcessed(through: sent)
+                        do {
+                            try pipeline.startRecording(outputRoot: outputRoot, stem: stem, multiPerson: multiPerson,
+                                                        waitsForEncoder: true)
+                        } catch {
                             throw ImportError.recorder(error)
                         }
                         recorderStarted = true
                     }
-                    progress(sent, max(total, sent))
                 }
+                // 読み終わった（か読み出しに失敗した）：送ったフレームの処理が終わるのを待ってから決める
+                try waitProcessed(through: sent)
                 if isCancelled() || reader.status != .failed { break reading }
                 // YCbCr の出力を足した状態で読み出せなくなった（最初のフレームか，最初の BGRA のフレームを送った直後）なら，
-                // YCbCr なしで開き直し，送ったフレームの後から続ける（推論用の画像は BGRA から作る）
+                // YCbCr なしで開き直し，送ったフレームの後から続ける（推論用の画像は BGRA から作る）。
+                // 先読みは送る直前にしかしないので，送っていないフレームは残っていない
                 guard reopensWithoutYUV(sent: sent, hasYUV: yuvOutput != nil) else { throw ImportError.readFailed(reader.error) }
                 reader.cancelReading()
                 opened = try openReader(asset: asset, track: track, yuvFormat: nil)
                 aligner = PresentationAligner()
                 resumeAfter = lastSentPTS
             }
+            // 中止したときも，送ったフレームの処理が終わるのを待つ（送ったフレームは全部記録する．待てなければそのまま閉じる）
+            if processed < sent { try? waitProcessed(through: sent) }
             guard sent > 0 else { throw ImportError.noFrames }
         } catch {
             // 失敗しても必ず録画を閉じる（閉じないとレコーダーが付いたまま残り，カメラの映像が書き足され続ける）
@@ -184,6 +254,17 @@ nonisolated enum VideoImporter {
                       skippedVideoFrames: recorder.skippedVideoFrames, depthNote: depthNote,
                       bgraFallbackFrames: bgraFallbackFrames, trackInfoNote: info.note)
     }
+
+    /// 読み出して変換したフレーム（まだ送っていない）
+    private struct Prepared {
+        let pts: CMTime
+        let ms: Int
+        /// 書き出す動画・表示の画像（画素のコピー．作れなければ nil で，送れないフレームとして扱う）
+        let image: CGImage?
+        let payload: InferencePayload
+    }
+    /// 次に送るフレームを読んだ結果（フレーム，読み終わり（か読み出しの失敗），中止）
+    private enum Next { case frame(Prepared), end, cancelled }
 
     /// 読み出しに失敗したときに YCbCr の出力なしで開き直すか：YCbCr の出力を足していて，送ったフレームが
     /// 0 か 1（最初の BGRA のフレームの読み出しの後で YCbCr の出力が失敗した）のときだけ。それより後で失敗したら
@@ -331,19 +412,6 @@ nonisolated enum VideoImporter {
                 if h.pts == pts { return h.item }
                 if h.pts > pts { held = h; unmatched += 1; return nil }
             }
-        }
-    }
-
-    /// 送ったフレームの処理が終わるのを待つ。短い刻みで待ち，サイドカーが終了したら失敗にする
-    /// deadline はそのフレームの結果の期限（handleFileFrame が返した値．重いフレームは長い）
-    private static func waitProcessed(_ done: DispatchSemaphore, pipeline: LandmarkPipeline, frame: Int,
-                                      deadline: TimeInterval) throws {
-        // サイドカーの期限（LandmarkerClient が止まったサイドカーを終了させる）より少しだけ長く待つ
-        // 期限はスリープ中に進まない時計（systemUptime）で測る（スリープから戻った直後に期限切れにしない）
-        let limit = UptimeDeadline(seconds: deadline + 5)
-        while done.wait(timeout: .now() + 0.25) == .timedOut {
-            if !pipeline.isSidecarRunning { throw ImportError.sidecarExited(frame) }
-            if limit.isExpired() { throw ImportError.timeout(frame) }
         }
     }
 
