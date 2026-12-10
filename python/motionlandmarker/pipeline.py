@@ -6,6 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -40,6 +41,7 @@ class Processed:
     # 状態表示用（GUI のスレッドから検出器を直接読まないように，処理したスレッドで作って渡す）
     accel: str = ""                              # 使っている演算装置（例: "MediaPipe CPU · YOLO MPS"）
     depth_status: str = ""                       # 深度推定の状態（例: "深度 160 ms"）
+    rendered: bool = True                        # 表示用の画像を作ったか（process の render が偽なら作らない）
 
 
 class Pipeline:
@@ -183,10 +185,12 @@ class Pipeline:
         self.process(np.zeros((ih, iw, 3), np.uint8), 0, dummy=True)
         self.reset_timing()
 
-    def process(self, bgr: np.ndarray, timestamp_ms: int, dummy: bool = False, render: bool = True):
+    def process(self, bgr: np.ndarray, timestamp_ms: int, dummy: bool = False,
+                render: bool | Callable[[], bool] = True):
         """フレーム（BGR）を処理して Processed を返す．dummy は prepare のダミー（深度推定・録画・入力サイズの記録をしない）．
         render が偽なら表示用の画像（image，tiles，overlay，depth_view）を作らない（動画の処理で表示しないフレーム．
-        検出・指標・録画は同じ）."""
+        検出・指標・録画は同じ）．関数なら検出の後（描く直前）に呼んで決める（GUI が前の結果を受け取るのを
+        検出の間まで待てるように．作ったかは Processed.rendered）."""
         if bgr is None or bgr.ndim != 3 or bgr.shape[0] < 2 or bgr.shape[1] < 2:
             raise ValueError(f"invalid frame: {None if bgr is None else bgr.shape}")
         h, w = bgr.shape[:2]
@@ -216,6 +220,8 @@ class Pipeline:
                 slot_metrics[p.slot] = M.compute(f, self.previous_by_slot.get(p.slot), aspect=w / h)
                 by_slot[p.slot] = f
             self.previous_by_slot = by_slot
+            if callable(render):
+                render = bool(render())
             style = self.live_style if render else "hidden"
             if style == "hidden":
                 image = None
@@ -273,7 +279,7 @@ class Pipeline:
             accel, depth_status = self.detector.accel, self.depth_status
         return Processed(image, frame, metrics, recorded, tiles=tiles, slot_metrics=slot_metrics, overlay=overlay,
                          depth_view=depth_view, recording_error=recording_error, recording_stopped=recording_stopped,
-                         accel=accel, depth_status=depth_status)
+                         accel=accel, depth_status=depth_status, rendered=bool(render))
 
     def start_recording(self, output_root: Path, stem: str, multi_person: bool = False):
         """録画を予約する．Recorder は次に処理するフレームで，そのフレームのサイズで作る

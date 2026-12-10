@@ -107,7 +107,7 @@ def test_gui_import_preview_frames_unchanged(qapp, fake_detectors, tmp_path, mon
     w.pipeline.live_style = "overlay"
     flags = []
     orig = w.pipeline.process
-    w.pipeline.process = lambda bgr, ts, **k: (flags.append(k.get("render", True)), orig(bgr, ts, **k))[1]
+    w.pipeline.process = lambda bgr, ts, **k: (lambda r: (flags.append(r.rendered), r)[1])(orig(bgr, ts, **k))
     shown = []
     w.result.connect(lambda r: shown.append(r))
     # GUI が結果を受け取る（display_pending を下ろす）のは，3 フレーム目と 4 フレーム目と 7 フレーム目の処理の後
@@ -121,4 +121,38 @@ def test_gui_import_preview_frames_unchanged(qapp, fake_detectors, tmp_path, mon
     assert [r.frame.timestamp_ms for r in shown] == ms
     assert all(r.image is not None for r in shown)
     assert flags == [i in (1, 4, 5, 8) for i in range(1, 10)]
+    w.pipeline.close()
+
+
+def test_gui_import_decides_display_after_detection(qapp, fake_detectors, tmp_path, monkeypatch):
+    """表示するかは検出の後（描く直前）に決める（前と同じく，GUI はそのフレームの検出の間まで受け取りを終えればよい）．
+    検出の最中に display_pending が下りたフレームは表示する."""
+    import motionlandmarker.gui.worker as wk
+
+    frames = _frames(9)
+    monkeypatch.setattr(cv2, "VideoCapture", _fake_capture(frames))
+    w = wk.Worker()
+    log = []
+    n = [0]
+
+    def detect(rgb, ts, depth=None):
+        n[0] += 1
+        log.append(("detect", n[0]))
+        if n[0] in (3, 4, 7):
+            w.display_pending.clear()          # GUI が前の結果を受け取った（このフレームの検出の最中）
+        return multi_frame(people(3, t=ts / 100), ts)
+    w.pipeline.detector.detect = detect
+    w.pipeline.live_style = "overlay"
+    pending = w.display_pending.is_set
+    monkeypatch.setattr(w.display_pending, "is_set", lambda: (log.append(("ask", n[0])), pending())[1])
+    shown = []
+    w.result.connect(lambda r: shown.append(r))
+    w.run_import(str(tmp_path / "clip.mp4"), str(tmp_path / "out"), False)
+    ms = [int(round(i * 1000 / 30)) for i in (1, 3, 4, 7)]
+    assert [r.frame.timestamp_ms for r in shown] == ms
+    assert all(r.image is not None for r in shown)
+    # 各フレームで，表示するかを聞くのは検出の後
+    for k in range(1, 10):
+        assert log.index(("detect", k)) < log.index(("ask", k))
+    assert ("ask", 0) not in log
     w.pipeline.close()
