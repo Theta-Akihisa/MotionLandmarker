@@ -184,6 +184,9 @@ nonisolated final class H264Writer: @unchecked Sendable {
     /// 従来どおり捨てて進む．pipeline の queue を止め続けないように）
     private let waitsForEncoder: Bool
     static let encoderWaitLimit: TimeInterval = 2
+    /// 一度 encoderWaitLimit まで待っても受け付けなかった（書き出しが詰まった）。以後は待たずに従来どおり捨てる
+    /// （フレームごとに待ち続けて長い動画の処理が終わらなくならないように）
+    private(set) var encoderStalled = false
 
     init(url: URL, size: CGSize, waitsForEncoder: Bool = false) throws {
         self.url = url
@@ -214,10 +217,11 @@ nonisolated final class H264Writer: @unchecked Sendable {
             started = true
         }
         guard lastTime == .invalid || time > lastTime else { skipped += 1; return }
-        if waitsForEncoder, !input.isReadyForMoreMediaData {
+        if waitsForEncoder, !encoderStalled, !input.isReadyForMoreMediaData {
             // 実時間の設定（expectsMediaDataInRealTime）は変えずに（符号化の結果を変えない），受け付けるまで待つ
             let limit = UptimeDeadline(seconds: Self.encoderWaitLimit)
             while !input.isReadyForMoreMediaData, writer.status == .writing, !limit.isExpired() { usleep(500) }
+            if !input.isReadyForMoreMediaData { encoderStalled = true }
         }
         guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { skipped += 1; return }
         var pb: CVPixelBuffer?
