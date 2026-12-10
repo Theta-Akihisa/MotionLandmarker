@@ -68,6 +68,9 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     private let queue = DispatchQueue(label: "landmark.pipeline")
     /// 制御メッセージ（モード・深度推定）を 1 つずつ順に送るためのキュー。前の応答を待ってから次を送る
     private let controlQueue = DispatchQueue(label: "landmark.control")
+    /// 推論が空くのを待っている（まだ送れていない）制御メッセージの数。動画の処理は次のフレームを送るのを譲る
+    /// （結果を受け取ってすぐ次を送るので，譲らないと制御メッセージが空きを取れずに待たされ続ける）
+    private let controlWaiting = OSAllocatedUnfairLock(initialState: 0)
     /// 深度推定の設定の応答を待つ側（動画の処理）
     private let depthReplyLock = NSLock()
     private var depthReplyWaiter: (DispatchSemaphore, DepthStatusBox)?
@@ -176,6 +179,10 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
 
     /// 推論中（送ったフレームの結果・制御メッセージの応答待ち）か。準備ができていない・終了したサイドカーでは false
     var isInferenceBusy: Bool { client.isReady && client.isBusy }
+
+    /// 送るのを待っている制御メッセージがあるか（動画の処理は次のフレームを送らずに譲る）。
+    /// 制御メッセージは送れるか，サイドカーが終了するか，諦めたら数えなくなる
+    var isControlWaiting: Bool { controlWaiting.withLock { $0 > 0 } }
 
     /// サイドカーが動いているか（終了していれば false）
     var isSidecarRunning: Bool { client.isRunning }
@@ -471,6 +478,8 @@ nonisolated final class LandmarkPipeline: @unchecked Sendable {
     /// 前の制御メッセージ（モデルの読み込みで数秒〜数十秒）の応答を待つので，サイドカーが動いている間は諦めない
     @discardableResult
     private func sendControlWhenIdle(giveUp: () -> Bool = { false }, _ send: () -> Bool) -> Bool {
+        controlWaiting.withLock { $0 += 1 }
+        defer { controlWaiting.withLock { $0 -= 1 } }
         while client.isRunning && !giveUp() {
             waitUntilIdle()
             if giveUp() { return false }

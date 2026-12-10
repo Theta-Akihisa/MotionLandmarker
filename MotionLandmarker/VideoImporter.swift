@@ -136,9 +136,10 @@ nonisolated enum VideoImporter {
         }
         /// 送ったフレームの結果を受け取る（推論が空く）のを待つ。中止されたら false。
         /// 送ったフレームの処理が終わるまではその期限で諦める（終わった後も空かないのは画面の操作の制御メッセージ．
-        /// 以前と同じく期限なしで待つ）。サイドカーが終了したら空いたことになり，送れずに失敗する（sidecarExited）
+        /// 以前と同じく期限なしで待つ）。サイドカーが終了したら空いたことになり，送れずに失敗する（sidecarExited）。
+        /// 送るのを待っている制御メッセージがあれば，それが送られるまで次のフレームを送らずに譲る
         func waitSendable() throws -> Bool {
-            while pipeline.isInferenceBusy {
+            while pipeline.isInferenceBusy || pipeline.isControlWaiting {
                 if isCancelled() { return false }
                 if done.wait(timeout: .now() + 0.001) == .success { countProcessed(); continue }
                 if processed < sent, limits[sent]?.isExpired() == true { throw ImportError.timeout(sent) }
