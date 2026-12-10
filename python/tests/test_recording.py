@@ -229,10 +229,10 @@ def test_recording_error_while_recording_stops_and_keeps_rows_aligned(tmp_path, 
         assert res.recording_error is None
     assert res.recorded == 6
 
-    def broken(a):
+    def broken(*a):
         raise ValueError("壊れた値")
 
-    monkeypatch.setattr(rec, "_pose_json", broken)       # 動画と CSV の行を作った後の JSON で失敗する
+    monkeypatch.setattr(rec, "_pose_text", broken)       # 動画と CSV の行を作った後の JSON で失敗する
     res = pipe.process(_bgr(), 6 * 33)
     assert res.recording_error == "ValueError: 壊れた値"
     assert res.recording_stopped is not None and res.recording_stopped.frame_count == 6
@@ -246,7 +246,7 @@ def test_recording_error_on_first_frame_discards(tmp_path, monkeypatch):
     import motionlandmarker.recorder as rec
     pipe = _no_model_pipeline()
     pipe.start_recording(tmp_path, "s")
-    monkeypatch.setattr(rec, "_pose_json", lambda a: 1 / 0)
+    monkeypatch.setattr(rec, "_pose_text", lambda *a: 1 / 0)
     res = pipe.process(_bgr(), 0)
     assert res.recording_error.startswith("ZeroDivisionError") and res.recording_stopped is None
     assert not (tmp_path / "csv" / "s" / "s_pose.csv").exists()

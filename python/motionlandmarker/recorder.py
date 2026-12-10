@@ -66,10 +66,11 @@ def open_writer(path: Path, fps: float, size: tuple[int, int]) -> cv2.VideoWrite
     raise RuntimeError(f"Cannot open VideoWriter for {path}")
 
 
-def _xyz_cols(a: np.ndarray, count: int) -> list[str]:
+def _xyz_cols(a: np.ndarray, count: int) -> list:
     if len(a) != count:
         return [""] * (count * 3)
-    return [repr(float(v)) for row in a for v in row[:3]]
+    # csv は float を repr と同じ文字列で書く（Python の float にしてから渡す）
+    return np.asarray(a, np.float64)[:, :3].ravel().tolist()
 
 
 def _xyz_json(a: np.ndarray, count: int):
@@ -96,6 +97,144 @@ def _person_json(q: Person) -> dict:
             if getattr(q, key) is not None:
                 d[key] = round(float(getattr(q, key)), 4)
     return d
+
+
+# ---------------------------------------------------------------- JSON の要素をテンプレートで作る
+# json.dumps(indent=2) は純 Python で遅い（顔 478 点・複数人で 1 フレーム数十 ms）．要素の形（部位の有無など）ごとに，
+# 値の位置を %r にした文字列を json.dumps で 1 回作って覚え，値を流し込む（float の %r は json.dumps と同じ文字列）．
+# NaN・inf を含む要素は json.dumps が NaN・Infinity と書くので，その要素だけ今までどおり json.dumps で作る．
+
+_SLOT = "\x00"                         # テンプレートを作るときの値の印（キーには現れない）
+_SLOT_JSON = json.dumps(_SLOT)
+_XYZ = ("x", "y", "z")
+_XYZV = ("x", "y", "z", "visibility")
+_templates: dict = {}
+
+
+def _template(key, skeleton) -> str:
+    """skeleton()（値の位置に _SLOT を置いた要素）を書く文字列にし，値の位置を %r にしたもの（key ごとに覚える）."""
+    t = _templates.get(key)
+    if t is None:
+        t = _templates[key] = _JsonArrayWriter.encode(skeleton()).replace("%", "%%").replace(_SLOT_JSON, "%r")
+    return t
+
+
+def _points_skeleton(a: np.ndarray | None, cols: tuple[str, ...]):
+    return None if a is None else [dict.fromkeys(cols, _SLOT)] * len(a)
+
+
+def _points(a: np.ndarray, count: int, cols: tuple[str, ...]) -> np.ndarray | None:
+    """部位の点（count 点でなければ None）．書く列だけにした float の配列."""
+    return np.asarray(a, np.float64)[:, :len(cols)] if len(a) == count else None
+
+
+def _finite(*arrays) -> bool:
+    return all(a is None or np.isfinite(a).all() for a in arrays)
+
+
+def _values(*arrays) -> list:
+    out = []
+    for a in arrays:
+        if a is not None:
+            out += a.ravel().tolist()
+    return out
+
+
+def _face_text(i: int, ts: int, p: Person) -> str:
+    a = _points(p.face, FACE_COUNT, _XYZ)
+    if not _finite(a):
+        return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "landmarks": _xyz_json(p.face, FACE_COUNT)})
+    t = _template(("face", a is None), lambda: {"frame": _SLOT, "timestamp_ms": _SLOT,
+                                                "landmarks": _points_skeleton(a, _XYZ)})
+    return t % (i, ts, *_values(a))
+
+
+def _hand_text(i: int, ts: int, p: Person) -> str:
+    left, right = _points(p.left_hand, HAND_COUNT, _XYZ), _points(p.right_hand, HAND_COUNT, _XYZ)
+    if not _finite(left, right):
+        return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "left": _xyz_json(p.left_hand, HAND_COUNT),
+                                        "right": _xyz_json(p.right_hand, HAND_COUNT)})
+    t = _template(("hand", left is None, right is None),
+                  lambda: {"frame": _SLOT, "timestamp_ms": _SLOT,
+                           "left": _points_skeleton(left, _XYZ), "right": _points_skeleton(right, _XYZ)})
+    return t % (i, ts, *_values(left, right))
+
+
+def _pose_text(i: int, ts: int, p: Person) -> str:
+    a = _points(p.pose, POSE_COUNT, _XYZV)
+    if not _finite(a):
+        return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "landmarks": _pose_json(p.pose)})
+    t = _template(("pose", a is None), lambda: {"frame": _SLOT, "timestamp_ms": _SLOT,
+                                                "landmarks": _points_skeleton(a, _XYZV)})
+    return t % (i, ts, *_values(a))
+
+
+def _people_parts():
+    """people.json の要素の先頭と末尾（人物の部分を除く．先頭は frame と timestamp_ms の %r を含む）と，人物の字下げ."""
+    t = _templates.get("people")
+    if t is None:
+        mark = "\x01"
+        text = _JsonArrayWriter.encode({"frame": _SLOT, "timestamp_ms": _SLOT, "people": [mark]})
+        line = next(x for x in text.split("\n") if x.endswith(json.dumps(mark)))
+        indent = line[:len(line) - len(json.dumps(mark))]
+        head, tail = text.split(line)
+        t = _templates["people"] = (head.replace("%", "%%").replace(_SLOT_JSON, "%r"), tail, indent)
+    return t
+
+
+def _person_text(q: Person, indent: str) -> str | None:
+    """people.json の 1 人分（字下げ済み）．NaN・inf を含むなら None."""
+    pose, face = _points(q.pose, POSE_COUNT, _XYZV), _points(q.face, FACE_COUNT, _XYZ)
+    left, right = _points(q.left_hand, HAND_COUNT, _XYZ), _points(q.right_hand, HAND_COUNT, _XYZ)
+    arrays = [pose, face, left, right]
+    numbered = q.bbox is not None and q.slot > 0
+    extra: list = []
+    world = None
+    present: tuple = ()
+    if numbered:
+        bbox = [float(v) for v in q.bbox]
+        world = _points(q.pose_world, POSE_COUNT, _XYZ)
+        dist = [round(float(getattr(q, k)), 4) if getattr(q, k) is not None else None
+                for k in ("distance_m", "shoulder_m")]
+        if not all(np.isfinite(v) for v in bbox + [v for v in dist if v is not None]):
+            return None
+        present = (len(bbox), world is None, dist[0] is None, dist[1] is None)
+        extra = bbox
+    if not _finite(*arrays, world):
+        return None
+    key = ("person", indent, pose is None, face is None, left is None, right is None, numbered, present)
+
+    def skeleton():
+        d = {"pose": _points_skeleton(pose, _XYZV), "face": _points_skeleton(face, _XYZ),
+             "left": _points_skeleton(left, _XYZ), "right": _points_skeleton(right, _XYZ)}
+        if numbered:
+            d["bbox"] = [_SLOT] * len(extra)
+            d["slot"] = _SLOT
+            if world is not None:
+                d["world"] = _points_skeleton(world, _XYZ)
+            for k, v in zip(("distance_m", "shoulder_m"), dist):
+                if v is not None:
+                    d[k] = _SLOT
+        return indent + json.dumps(d, indent=2).replace("\n", "\n" + indent)
+
+    t = _templates.get(key)
+    if t is None:
+        t = _templates[key] = skeleton().replace("%", "%%").replace(_SLOT_JSON, "%r")
+    values = _values(*arrays)
+    if numbered:
+        values += extra
+        values.append(int(q.slot))
+        values += _values(world)
+        values += [v for v in dist if v is not None]
+    return t % tuple(values)
+
+
+def _people_text(i: int, ts: int, people: list[Person]) -> str:
+    head, tail, indent = _people_parts()
+    texts = [_person_text(q, indent) for q in people]
+    if not people or any(x is None for x in texts):
+        return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "people": [_person_json(q) for q in people]})
+    return head % (i, ts) + ",\n".join(texts) + tail
 
 
 class _JsonArrayWriter:
@@ -231,27 +370,21 @@ class Recorder:
         rows = [
             (self._face_w, [i, ts] + _xyz_cols(p.face, FACE_COUNT)),
             (self._hand_w, [i, ts] + _xyz_cols(p.left_hand, HAND_COUNT) + _xyz_cols(p.right_hand, HAND_COUNT)),
-            (self._pose_w, [i, ts] + ([repr(float(v)) for row in p.pose for v in row] if p.has_pose
+            (self._pose_w, [i, ts] + (np.asarray(p.pose, np.float64).ravel().tolist() if p.has_pose
                                       else [""] * (POSE_COUNT * 4))),
             (self._metrics_w, [i, ts] + [repr(float(metrics[k])) if k in metrics else "" for k in KINDS]),
         ]
-        items = [
-            (self._json_face, {"frame": i, "timestamp_ms": ts, "landmarks": _xyz_json(p.face, FACE_COUNT)}),
-            (self._json_hand, {"frame": i, "timestamp_ms": ts,
-                               "left": _xyz_json(p.left_hand, HAND_COUNT), "right": _xyz_json(p.right_hand, HAND_COUNT)}),
-            (self._json_pose, {"frame": i, "timestamp_ms": ts, "landmarks": _pose_json(p.pose)}),
-        ]
+        texts = [(self._json_face, _face_text(i, ts, p)), (self._json_hand, _hand_text(i, ts, p)),
+                 (self._json_pose, _pose_text(i, ts, p))]
         if self.multi_person:
             people = ([p] if p.has_pose else []) + list(frame.others)
-            items.append((self._json_people, {"frame": i, "timestamp_ms": ts,
-                                              "people": [_person_json(q) for q in people]}))
+            texts.append((self._json_people, _people_text(i, ts, people)))
         else:
             row = {"frame": i, "timestamp_ms": ts}
             for key in ("distance_m", "shoulder_m"):
                 if getattr(p, key) is not None:
                     row[key] = round(float(getattr(p, key)), 4)
-            items.append((self._json_depth, row))
-        texts = [(j, j.encode(item)) for j, item in items]
+            texts.append((self._json_depth, _JsonArrayWriter.encode(row)))
         for (writer, _), img in zip(self._writers, images):
             writer.write(img)
         for w, r in rows:
