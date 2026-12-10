@@ -171,11 +171,13 @@ def crop_rect(bbox: tuple[float, float, float, float], size: tuple[int, int],
 
 
 def _crop(background: np.ndarray, rect: tuple[int, int, int, int], fill) -> np.ndarray:
-    """rect を切り出す．画像の外の部分は fill で塗る."""
+    """rect を切り出す．画像の外の部分は fill で塗る．rect が画像の中に収まるときは複写せず background の
+    一部（参照）を返すので，書き換えないこと（縮小などの入力にだけ使う）."""
     x1, y1, x2, y2 = rect
     h, w = background.shape[:2]
-    img = np.empty((y2 - y1, x2 - x1, 3), np.uint8)
-    img[:] = fill
+    if 0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h:
+        return background[y1:y2, x1:x2]
+    img = _filled(y2 - y1, x2 - x1, fill)
     sx1, sy1, sx2, sy2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
     if sx2 > sx1 and sy2 > sy1:
         img[sy1 - y1:sy2 - y1, sx1 - x1:sx2 - x1] = background[sy1:sy2, sx1:sx2]
@@ -218,7 +220,7 @@ def person_tiles(people: list[Person], background: np.ndarray | None, size: tupl
         if style == "skeleton" or background is None:
             img = _filled(out[1], out[0], _bgr(*Palette.sketch_bg))
         else:
-            img = _crop(background, rect, (0, 0, 0))
+            img = _crop(background, rect, (0, 0, 0))      # 参照のことがある（書き換えない．resize は新しい画像を返す）
             img = cv2.resize(img, out, interpolation=cv2.INTER_AREA if img.shape[0] > TILE_HEIGHT else cv2.INTER_LINEAR)
         if style != "raw":
             draw_person(img, _person_in_rect(p, rect, size), options)
