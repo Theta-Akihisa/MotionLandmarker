@@ -52,6 +52,15 @@ class DrawOptions:
 ALL = DrawOptions()
 
 
+def _filled(h: int, w: int, color: tuple[int, int, int]) -> np.ndarray:
+    """1 色で塗った BGR 画像（h, w, 3）．img[:] = color は画素ごとの代入で遅い（1280×720 で約 2 ms）ので，
+    先頭の行だけを塗り，残りの行へ行ごとに複写する（同じ画素値）."""
+    img = np.empty((h, w, 3), np.uint8)
+    img[0] = color
+    img[1:] = img[0]
+    return img
+
+
 def _pt(a: np.ndarray, i: int, w: int, h: int) -> tuple[int, int]:
     return (int(a[i, 0] * w), int(a[i, 1] * h))
 
@@ -109,8 +118,7 @@ def compose(frame: Frame | None, background: np.ndarray | None, size: tuple[int,
     if background is not None:
         img = background.copy()
     else:
-        img = np.empty((h, w, 3), np.uint8)
-        img[:] = _bgr(*Palette.sketch_bg)
+        img = _filled(h, w, _bgr(*Palette.sketch_bg))
     if frame is None:
         return img
     if frame.others:
@@ -208,8 +216,7 @@ def person_tiles(people: list[Person], background: np.ndarray | None, size: tupl
         x1, y1, x2, y2 = rect
         out = (max(1, int(round(TILE_HEIGHT * aspect))), TILE_HEIGHT)
         if style == "skeleton" or background is None:
-            img = np.empty((out[1], out[0], 3), np.uint8)
-            img[:] = _bgr(*Palette.sketch_bg)
+            img = _filled(out[1], out[0], _bgr(*Palette.sketch_bg))
         else:
             img = _crop(background, rect, (0, 0, 0))
             img = cv2.resize(img, out, interpolation=cv2.INTER_AREA if img.shape[0] > TILE_HEIGHT else cv2.INTER_LINEAR)
@@ -285,8 +292,7 @@ def overlay_view(people: list[Person], image_aspect: float, reference: int, canv
     """
     h = OVERLAY_HEIGHT
     w = max(1, int(round(h * canvas_aspect)))
-    img = np.empty((h, w, 3), np.uint8)
-    img[:] = _bgr(*Palette.sketch_bg)
+    img = _filled(h, w, _bgr(*Palette.sketch_bg))
     norms = {p.slot: n for p in people if p.slot > 0 and (n := N.normalize(p, image_aspect)) is not None}
     if not norms:
         return Overlay(img, reference, [])
