@@ -286,6 +286,9 @@ nonisolated enum VideoImporter {
             let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             ])
+            // 読み出したバッファは書き換えない（回転は別のバッファに書き，推論用の画像・書き出す画像は読んで作る．保持するのは
+            // 合わせ待ちの YCbCr の 1 枚だけ）ので，デコーダのバッファをコピーせずに受け取る
+            output.alwaysCopiesSampleData = false
             guard reader.canAdd(output) else { return nil }
             reader.add(output)
             var yuvOutput: AVAssetReaderTrackOutput?
@@ -293,6 +296,7 @@ nonisolated enum VideoImporter {
                 let o = AVAssetReaderTrackOutput(track: track, outputSettings: [
                     kCVPixelBufferPixelFormatTypeKey as String: yuvFormat,
                 ])
+                o.alwaysCopiesSampleData = false
                 if reader.canAdd(o) { reader.add(o); yuvOutput = o }
             }
             guard reader.startReading() else { return nil }
