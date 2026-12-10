@@ -128,6 +128,12 @@ def _points(a: np.ndarray, count: int, cols: tuple[str, ...]) -> np.ndarray | No
     return np.asarray(a, np.float64)[:, :len(cols)] if len(a) == count else None
 
 
+def _plain_ints(i, ts) -> bool:
+    """frame と timestamp_ms が Python の int か（%r が json.dumps と同じ文字列になる．bool・numpy の整数・float は
+    json.dumps の経路で作る）."""
+    return type(i) is int and type(ts) is int
+
+
 def _finite(*arrays) -> bool:
     return all(a is None or np.isfinite(a).all() for a in arrays)
 
@@ -142,7 +148,7 @@ def _values(*arrays) -> list:
 
 def _face_text(i: int, ts: int, p: Person) -> str:
     a = _points(p.face, FACE_COUNT, _XYZ)
-    if not _finite(a):
+    if not (_plain_ints(i, ts) and _finite(a)):
         return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "landmarks": _xyz_json(p.face, FACE_COUNT)})
     t = _template(("face", a is None), lambda: {"frame": _SLOT, "timestamp_ms": _SLOT,
                                                 "landmarks": _points_skeleton(a, _XYZ)})
@@ -151,7 +157,7 @@ def _face_text(i: int, ts: int, p: Person) -> str:
 
 def _hand_text(i: int, ts: int, p: Person) -> str:
     left, right = _points(p.left_hand, HAND_COUNT, _XYZ), _points(p.right_hand, HAND_COUNT, _XYZ)
-    if not _finite(left, right):
+    if not (_plain_ints(i, ts) and _finite(left, right)):
         return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "left": _xyz_json(p.left_hand, HAND_COUNT),
                                         "right": _xyz_json(p.right_hand, HAND_COUNT)})
     t = _template(("hand", left is None, right is None),
@@ -162,7 +168,7 @@ def _hand_text(i: int, ts: int, p: Person) -> str:
 
 def _pose_text(i: int, ts: int, p: Person) -> str:
     a = _points(p.pose, POSE_COUNT, _XYZV)
-    if not _finite(a):
+    if not (_plain_ints(i, ts) and _finite(a)):
         return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "landmarks": _pose_json(p.pose)})
     t = _template(("pose", a is None), lambda: {"frame": _SLOT, "timestamp_ms": _SLOT,
                                                 "landmarks": _points_skeleton(a, _XYZV)})
@@ -231,7 +237,7 @@ def _person_text(q: Person, indent: str) -> str | None:
 
 def _people_text(i: int, ts: int, people: list[Person]) -> str:
     head, tail, indent = _people_parts()
-    texts = [_person_text(q, indent) for q in people]
+    texts = [_person_text(q, indent) for q in people] if _plain_ints(i, ts) else [None]
     if not people or any(x is None for x in texts):
         return _JsonArrayWriter.encode({"frame": i, "timestamp_ms": ts, "people": [_person_json(q) for q in people]})
     return head % (i, ts) + ",\n".join(texts) + tail

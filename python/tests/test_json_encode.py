@@ -156,3 +156,27 @@ def test_csv_cols_match_repr(seed):
     assert rec._xyz_cols(np.zeros((0, 3)), HAND_COUNT) == [""] * (HAND_COUNT * 3)
     ints = np.ones((HAND_COUNT, 3), np.int64)        # 整数の配列でも 1.0 と書く（repr(float(v)) と同じ）
     assert rec._xyz_cols(ints, HAND_COUNT)[0] == 1.0 and isinstance(rec._xyz_cols(ints, HAND_COUNT)[0], float)
+
+
+@pytest.mark.parametrize("i, ts", [(np.int64(3), 33), (3, np.int64(33)), (True, 33), (3, False), (3, 33.5),
+                                   (3, np.float64(33.0)), (np.int32(3), np.int32(33)), (3.0, 33)])
+def test_non_int_frame_or_timestamp_same_as_json(i, ts):
+    """frame・timestamp_ms が Python の int でなければ json.dumps と同じ（書けない型なら同じ例外）."""
+    rng = np.random.default_rng(11)
+    p = _person(rng, special=False, numbered=True, dtype=np.float64)
+    ps = [p, _person(rng, special=False, numbered=True, dtype=np.float64)]
+    cases = [
+        (rec._face_text, p, {"frame": i, "timestamp_ms": ts, "landmarks": rec._xyz_json(p.face, FACE_COUNT)}),
+        (rec._hand_text, p, {"frame": i, "timestamp_ms": ts, "left": rec._xyz_json(p.left_hand, HAND_COUNT),
+                             "right": rec._xyz_json(p.right_hand, HAND_COUNT)}),
+        (rec._pose_text, p, {"frame": i, "timestamp_ms": ts, "landmarks": rec._pose_json(p.pose)}),
+        (rec._people_text, ps, {"frame": i, "timestamp_ms": ts, "people": [rec._person_json(q) for q in ps]}),
+    ]
+    for fn, arg, item in cases:
+        try:
+            expected = _old(item)
+        except TypeError:
+            with pytest.raises(TypeError):
+                fn(i, ts, arg)
+            continue
+        assert fn(i, ts, arg) == expected
