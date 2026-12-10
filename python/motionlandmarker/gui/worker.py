@@ -105,7 +105,9 @@ class Worker(QObject):
             r = import_video(Path(video), Path(output_root), self.pipeline, multi,
                              progress=lambda d, t: self.import_progress.emit(d, t),
                              is_cancelled=self.cancel_import.is_set,
-                             on_frame=self._show_import_frame)
+                             on_frame=self._show_import_frame,
+                             # GUI が前の結果を受け取っていない間は送らないので，表示用の画像も作らない
+                             want_display=lambda: not self.display_pending.is_set())
             self.import_finished.emit(r, "")
         except Exception as e:
             self.import_finished.emit(None, str(e))

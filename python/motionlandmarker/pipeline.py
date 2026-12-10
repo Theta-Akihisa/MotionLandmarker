@@ -183,8 +183,10 @@ class Pipeline:
         self.process(np.zeros((ih, iw, 3), np.uint8), 0, dummy=True)
         self.reset_timing()
 
-    def process(self, bgr: np.ndarray, timestamp_ms: int, dummy: bool = False):
-        """フレーム（BGR）を処理して Processed を返す．dummy は prepare のダミー（深度推定・録画・入力サイズの記録をしない）."""
+    def process(self, bgr: np.ndarray, timestamp_ms: int, dummy: bool = False, render: bool = True):
+        """フレーム（BGR）を処理して Processed を返す．dummy は prepare のダミー（深度推定・録画・入力サイズの記録をしない）．
+        render が偽なら表示用の画像（image，tiles，overlay，depth_view）を作らない（動画の処理で表示しないフレーム．
+        検出・指標・録画は同じ）."""
         if bgr is None or bgr.ndim != 3 or bgr.shape[0] < 2 or bgr.shape[1] < 2:
             raise ValueError(f"invalid frame: {None if bgr is None else bgr.shape}")
         h, w = bgr.shape[:2]
@@ -214,7 +216,7 @@ class Pipeline:
                 slot_metrics[p.slot] = M.compute(f, self.previous_by_slot.get(p.slot), aspect=w / h)
                 by_slot[p.slot] = f
             self.previous_by_slot = by_slot
-            style = self.live_style
+            style = self.live_style if render else "hidden"
             if style == "hidden":
                 image = None
             elif style == "raw":
