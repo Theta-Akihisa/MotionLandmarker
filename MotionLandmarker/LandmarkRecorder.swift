@@ -421,25 +421,40 @@ nonisolated final class JSONArrayFileWriter {
 
     func append(_ element: Any) {
         guard error == nil, !closed else { return }
-        var data: Data
-        if JSONSerialization.isValidJSONObject([element]) {
+        // 区切り（最初の要素は改行だけ）の後に要素を続ける
+        var data = Data((count == 0 ? "\n" : ",\n").utf8)
+        if Self.isWritable(element) {
             do {
-                data = try JSONSerialization.data(withJSONObject: element, options: [.sortedKeys, .fragmentsAllowed])
+                data.append(try JSONSerialization.data(withJSONObject: element, options: [.sortedKeys, .fragmentsAllowed]))
             } catch {
                 self.error = error
                 return
             }
         } else {
-            data = Data("null".utf8)
+            data.append(Data("null".utf8))
             error = NSError(domain: "MotionLandmarker", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "\(url.lastPathComponent) の \(count) 番目の要素を JSON にできません（有限でない数値など）"])
         }
-        data.insert(contentsOf: Data((count == 0 ? "\n" : ",\n").utf8), at: 0)
         do {
             try handle.write(contentsOf: data)
             count += 1
         } catch {
             self.error = error
+        }
+    }
+
+    /// JSONSerialization で書ける値か（書けない値を渡すと Objective-C の例外で落ちる）。録画の要素の型（辞書・配列・
+    /// 有限の Double・Int・String・NSNull）は Swift の値のままたどる（isValidJSONObject は Foundation の値に橋渡しして
+    /// たどるため，書くときの橋渡しと合わせて 2 回たどっていた）。それ以外の型は isValidJSONObject に任せる
+    static func isWritable(_ value: Any) -> Bool {
+        switch value {
+        case let v as Double: return v.isFinite
+        case is Int, is String, is NSNull: return true
+        case let a as [[String: Double]]: return a.allSatisfy { $0.values.allSatisfy(\.isFinite) }
+        case let a as [Double]: return a.allSatisfy(\.isFinite)
+        case let d as [String: Any]: return d.values.allSatisfy(isWritable)
+        case let a as [Any]: return a.allSatisfy(isWritable)
+        default: return JSONSerialization.isValidJSONObject([value])
         }
     }
 

@@ -685,6 +685,21 @@ nonisolated enum SelfCheck {
             let parsed = (try? Data(contentsOf: bad)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [Any]
             check(threw && parsed?.count == 2, "JSON：有限でない数値は書かずにエラーにする（ファイルは JSON のまま）")
         }
+        // 書けるかの判定（Swift の値のままたどる）は isValidJSONObject と同じ答え（入れ子の奥の NaN・無限大も見つける）
+        let nested: [Any] = [
+            ["frame": 1, "landmarks": [["x": 0.5, "y": 1.0, "z": -2.0]]] as [String: Any],
+            ["frame": 1, "landmarks": [["x": 0.5, "y": Double.nan, "z": -2.0]]] as [String: Any],
+            ["people": [["pose": NSNull(), "bbox": [0.1, 0.2, Double.infinity, 0.4], "slot": 2] as [String: Any]]] as [String: Any],
+            ["people": [["pose": NSNull(), "bbox": [0.1, 0.2, 0.3, 0.4], "slot": 2, "distance_m": 2.5] as [String: Any]]] as [String: Any],
+            ["frame": 3, "timestamp_ms": 100, "distance_m": -Double.infinity] as [String: Any],
+            ["ok": true, "f": Float(1.5), "s": "a"] as [String: Any],
+            ["f": Float.nan] as [String: Any],
+            [1: 2.0] as [Int: Double],
+            Date(),
+        ]
+        check(nested.allSatisfy { JSONArrayFileWriter.isWritable($0) == JSONSerialization.isValidJSONObject([$0]) }
+              && nested.map { JSONArrayFileWriter.isWritable($0) } == [true, false, false, true, false, true, false, false, false],
+              "JSON：書けるかの判定は isValidJSONObject と同じ（入れ子の NaN・無限大，知らない型）")
     }
 
     /// 録画（LandmarkRecorder）の JSON を逐次書き出しにしても，以前と同じ内容・同じファイルになるか（一時ディレクトリに書く）
