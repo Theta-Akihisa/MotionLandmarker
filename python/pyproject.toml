@@ -1,6 +1,6 @@
 [project]
 name = "motionlandmarker"
-version = "0.7.0"
+version = "0.8.0"
 description = "MediaPipe による上半身ランドマークのリアルタイム可視化・録画（Python 単体版，macOS / Windows / Linux）"
 # mediapipe は Swift 版のサイドカーと同じ 0.10 系に固定する（Mac と Windows で数値を揃えるため）．
 # 0.10 系の wheel は Python 3.12 まで．
