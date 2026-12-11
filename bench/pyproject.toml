@@ -1,0 +1,9 @@
+[project]
+name = "motionlandmarker-bench"
+version = "0.1.0"
+description = "MotionLandmarker の内部挙動（速度・遅延・メモリ・起動時間）の測定ハーネス（bench/README.md）"
+requires-python = ">=3.12"
+dependencies = ["psutil"]
+
+[tool.uv]
+package = false
